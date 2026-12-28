@@ -41,6 +41,13 @@ pip install PyQt6 PyQt6-Qt6 PyQt6-sip
 python videotrim.py
 ```
 
+### Run the tests
+
+```bash
+pip install pytest
+python -m pytest
+```
+
 ---
 
 ## Building a standalone executable (PyInstaller)

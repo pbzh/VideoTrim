@@ -23,7 +23,13 @@ python videotrim.py
 ```
 Both build scripts require `ffmpeg`/`ffprobe` on PATH; they locate them via `Get-Command`/`command -v` and bundle them **beside the executable** with `--add-binary "<path>;."` (`:` separator on macOS). `find_tool()` depends on that flat layout — change both together.
 
-There are **no tests** and no linter configured.
+### Tests
+```bash
+pip install pytest
+python -m pytest                     # ~20-30 s, needs ffmpeg/ffprobe on PATH
+python -m pytest tests/test_engine.py -k smart
+```
+`tests/test_engine.py` checks trims and freeze detection frame by frame against real ffmpeg output; `tests/test_gui.py` drives the window headless. Clips are generated per run in `tests/conftest.py`. Tests force software encoding, so AMF/VideoToolbox still need a manual check on real hardware. No linter is configured.
 
 ## Core behavior
 

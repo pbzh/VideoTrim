@@ -576,8 +576,6 @@ def trim_video(input_path: str, output_path: str, start: str, end: str,
 
     log_file("trim", input_path)
     args, mode = build_trim_args(input_path, tmp_path, start, end, encoder_mode)
-    if worker.cancelled:
-        return False, "Stopped"
     log(f"  start={start} end={end or 'EOF'} mode={mode} "
         f"replace={replace_source}")
     full = [FFMPEG, "-hide_banner"] + args
@@ -1554,6 +1552,7 @@ class VideoTrim(QMainWindow):
         for t in (self.encoder_thread, self.scan_thread, self.trim_thread, self.detect_thread):
             if t:
                 t.wait(5000)
+        self.player.setSource(QUrl())   # Qt can deadlock destroying a loaded player
         super().closeEvent(e)
 
 
