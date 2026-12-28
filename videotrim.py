@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""VideoTrim — a simple, fast video trimmer for macOS (Apple Silicon).
+"""VideoTrim — a simple, fast video trimmer for macOS and Windows.
 
 Minimal-quality-loss trimming built on ffmpeg:
   * Smart mode      — lossless stream-copy when the cut is on a keyframe,
-                      otherwise a frame-accurate near-lossless VideoToolbox
-                      re-encode.
+                      otherwise a frame-accurate near-lossless re-encode.
   * Stream Copy     — instant, lossless, keyframe-aligned.
-  * VideoToolbox    — hardware H.264 / HEVC, frame-accurate, near-lossless.
+  * Hardware        — H.264 / HEVC / AV1 re-encode, frame-accurate, near-lossless.
 
 Hardware encoders are auto-detected per machine: Apple VideoToolbox on macOS,
-AMD AMF and Intel Quick Sync on Windows (software x264 is the fallback).
+AMD AMF on Windows (software x264 is the fallback).
 
 Extras:
   * Detect Start    — find the first real frame change (skip a frozen intro).
@@ -33,7 +32,9 @@ import shlex
 import shutil
 import threading
 import subprocess
+from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from PyQt6.QtCore import Qt, QUrl, QThread, pyqtSignal, QObject
@@ -42,7 +43,7 @@ from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QDialog, QVBoxLayout, QHBoxLayout,
-    QGridLayout, QLabel, QPushButton, QLineEdit, QComboBox, QCheckBox,
+    QLabel, QPushButton, QLineEdit, QComboBox, QCheckBox,
     QSlider, QSpinBox, QFileDialog, QMessageBox, QPlainTextEdit, QFrame,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QSizePolicy,
 )
@@ -190,7 +191,14 @@ _WORKERS_LOCK = threading.Lock()
 
 
 def spawn(args: list[str], **kw) -> subprocess.Popen:
-    """Start a tracked subprocess so Stop All can kill it."""
+    """Start a tracked subprocess so Stop All can kill it.
+
+    ffmpeg prints UTF-8 plus raw metadata bytes, so never decode with the locale
+    codec. stdin is closed because ffmpeg treats a typed "q" as "quit, success".
+    """
+    kw.setdefault("stdin", subprocess.DEVNULL)
+    kw.setdefault("encoding", "utf-8")
+    kw.setdefault("errors", "replace")
     if _NO_WINDOW:
         kw.setdefault("creationflags", _NO_WINDOW)
     p = subprocess.Popen(args, **kw)
@@ -216,6 +224,8 @@ def unregister_worker(w) -> None:
 
 def stop_all() -> int:
     """Cancel every tracked worker and kill every running ffmpeg. Returns kills."""
+    with _PROCS_LOCK:
+        procs = list(_PROCS)
     with _WORKERS_LOCK:
         workers = list(_WORKERS)
     for w in workers:
@@ -223,8 +233,6 @@ def stop_all() -> int:
             w.cancel()
         except Exception:
             pass
-    with _PROCS_LOCK:
-        procs = list(_PROCS)
     for p in procs:
         try:
             p.kill()
@@ -237,9 +245,12 @@ def stop_all() -> int:
 
 def run(args: list[str], timeout: float | None = None,
         label: str = "cmd") -> subprocess.CompletedProcess:
-    """Run a tracked command, capturing text output; never raises on non-zero."""
+    """Run a tracked command, capturing text output; failure is a non-zero returncode."""
     log_cmd(label, args)
-    p = spawn(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        p = spawn(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:                # ffmpeg/ffprobe not installed
+        return subprocess.CompletedProcess(args, 127, "", str(e))
     try:
         out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -351,17 +362,31 @@ _HW_ENCODERS = [
      "AMD hardware HEVC (Windows) — smaller files"),
     ("AV1 (AMD AMF)", "av1_amf",
      "AMD hardware AV1 (RDNA3+, Windows) — best compression"),
-    ("H.264 (Intel QSV)", "h264_qsv", "Intel Quick Sync H.264"),
-    ("HEVC (Intel QSV)", "hevc_qsv", "Intel Quick Sync HEVC"),
-    ("AV1 (Intel QSV)", "av1_qsv", "Intel Quick Sync AV1"),
 ]
 
 
+def _encoder_works(encoder: str) -> bool:
+    """Encode a few blank frames: the only reliable test for GPU and driver support."""
+    cp = run([FFMPEG, "-hide_banner", "-v", "error",
+              "-f", "lavfi", "-i", "color=s=640x480:r=30", "-frames:v", "5",
+              "-c:v", encoder, *quality_args(encoder), "-f", "null", "-"],
+             timeout=15, label="encoder test")
+    return cp.returncode == 0
+
+
+@lru_cache(maxsize=1)
 def available_encoders() -> list[dict]:
-    cp = run([FFMPEG, "-hide_banner", "-encoders"], label="encoders")
-    out = cp.stdout or ""
+    """Hardware encoders that work on this machine.
+
+    `ffmpeg -encoders` lists what the build was compiled with, not what the GPU
+    supports, so every listed encoder is also tried.
+    """
+    listed = run([FFMPEG, "-hide_banner", "-encoders"], label="encoders").stdout
+    candidates = [e for e in _HW_ENCODERS if e[1] in listed]
+    with ThreadPoolExecutor(max_workers=len(_HW_ENCODERS)) as ex:
+        works = list(ex.map(_encoder_works, [enc for (_, enc, _) in candidates]))
     return [{"label": lbl, "encoder": enc, "hint": hint}
-            for (lbl, enc, hint) in _HW_ENCODERS if enc in out]
+            for (lbl, enc, hint), ok in zip(candidates, works) if ok]
 
 
 def quality_args(encoder: str) -> list[str]:
@@ -369,42 +394,65 @@ def quality_args(encoder: str) -> list[str]:
         return ["-q:v", "80"]           # 1-100, higher = better; ~visually lossless
     if "amf" in encoder:                # AMD: constant-QP, lower = better; no qp_b (av1)
         return ["-rc", "cqp", "-qp_i", "16", "-qp_p", "16", "-quality", "quality"]
-    if "qsv" in encoder:                # Intel: ICQ global_quality, lower = better
-        return ["-global_quality", "16"]
     if "libx26" in encoder:
         return ["-crf", "16", "-preset", "medium"]
+    if "libvpx" in encoder:             # constant quality, lower = better
+        return ["-crf", "18", "-b:v", "0", "-row-mt", "1", "-cpu-used", "4"]
     return []
 
 
-def smart_fallback_encoder() -> str:
-    """Best available HW encoder for a frame-accurate re-encode, by platform."""
-    out = (run([FFMPEG, "-hide_banner", "-encoders"], label="encoders").stdout or "")
-    prefer = ["h264_videotoolbox"] if sys.platform == "darwin" else ["h264_amf", "h264_qsv"]
-    for enc in prefer:
-        if enc in out:
-            return enc
+def audio_args(suffix: str) -> list[str]:
+    """Audio encoder for a re-encode; WebM and MPEG-PS cannot hold AAC."""
+    if suffix == ".webm":
+        return ["-c:a", "libopus", "-b:a", "192k"]
+    if suffix in (".mpg", ".mpeg"):
+        return ["-c:a", "ac3", "-b:a", "448k"]
+    return ["-c:a", "aac", "-b:a", "192k"]
+
+
+def smart_fallback_encoder(suffix: str) -> str:
+    """Best encoder on this machine for a frame-accurate re-encode into `suffix`."""
+    if suffix == ".webm":               # WebM cannot hold H.264
+        return "libvpx-vp9"
+    for e in available_encoders():
+        if e["encoder"].startswith("h264_"):
+            return e["encoder"]
     return "libx264"
 
 
-def start_on_keyframe(path: str, start_time: str) -> bool:
+_TB_RE = re.compile(r"^#tb 0: (\d+)/(\d+)", re.M)
+_PKT_RE = re.compile(r"^0,\s*-?\d+,\s*(-?\d+)", re.M)      # stream, dts, pts
+
+
+def _copy_start(path: str, seek: float) -> float | None:
+    """Time of the first video packet ffmpeg emits when stream-copying from `seek`."""
+    cp = run([FFMPEG, "-hide_banner", "-v", "error", "-ss", f"{seek:.3f}", "-i", path,
+              "-map", "0:v:0", "-c", "copy", "-frames:v", "1", "-f", "framecrc", "-"],
+             label="keyframe")
+    timebase = _TB_RE.search(cp.stdout)
+    packet = _PKT_RE.search(cp.stdout)
+    if not timebase or not packet:
+        return None
+    return seek + int(packet.group(1)) * int(timebase.group(1)) / int(timebase.group(2))
+
+
+# A copy starts at the last keyframe before the seek point, so a seek aimed right at
+# a keyframe can fall one GOP short: times are rounded to 1 ms, and ffmpeg seeks
+# 130 ms early in containers that index by dts (MKV). Aim slightly past it as well.
+_SEEK_NUDGES = (0.0, 0.010, 0.145)
+_KEYFRAME_TOLERANCE = 0.010
+
+
+def copy_seek_point(path: str, start_time: str) -> str | None:
+    """The -ss value that makes a stream copy begin at start_time, else None."""
     start = time_to_seconds(start_time)
     if start is None:
-        return False
-    cp = run([FFPROBE, "-v", "error", "-select_streams", "v:0",
-              "-skip_frame", "nokey",
-              "-show_entries", "frame=best_effort_timestamp_time",
-              "-read_intervals", f"{start:.3f}%+0.5",
-              "-of", "csv=p=0", path], label="keyframe")
-    if cp.returncode != 0:
-        return False
-    for line in cp.stdout.splitlines():
-        try:
-            ts = float(line.strip())
-        except ValueError:
-            continue
-        if abs(ts - start) <= 0.010:    # ~one frame tolerance
-            return True
-    return False
+        return None
+    for nudge in _SEEK_NUDGES:
+        first = _copy_start(path, start + nudge)
+        if first is not None and abs(first - start) <= _KEYFRAME_TOLERANCE:
+            return seconds_to_time(start + nudge)
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -413,55 +461,55 @@ def start_on_keyframe(path: str, start_time: str) -> bool:
 
 _FS_RE = re.compile(r"freeze_start:\s*([\d.]+)")
 _FE_RE = re.compile(r"freeze_end:\s*([\d.]+)")
+_PTS_RE = re.compile(r"pts_time:\s*([\d.]+)")
+
+_INTRO_LATEST_START = 0.5       # a freeze that begins later is not an intro
+_FREEZE_MIN = 1.0               # seconds; shorter freezes are ignored
 
 
-def parse_initial_freeze(text: str) -> tuple[bool, float, bool]:
-    """Return (starts_frozen, freeze_end_seconds, has_end).
+class IntroFreeze(NamedTuple):
+    frozen: bool
+    end: float | None           # None: still frozen where decoding stopped
+    failed: bool                # ffmpeg could not read the file
 
-    Detects a freeze that begins at/near t=0 (a frozen intro).
+
+def find_intro_freeze(path: str, worker: FfmpegThread, label: str,
+                      window: float | None = None) -> IntroFreeze:
+    """Look for a frozen intro, decoding no further than needed (at most `window` s).
+
+    showinfo prints each frame's time after freezedetect has seen it, so once a frame
+    past the last possible detection arrives without a freeze, there is no intro.
     """
+    limit = ["-t", f"{window:.3f}"] if window else []
+    args = [FFMPEG, "-hide_banner", "-i", path, *limit,
+            "-vf", f"freezedetect=n=-40dB:d={_FREEZE_MIN},showinfo=checksum=0",
+            "-map", "0:v:0", "-f", "null", "-"]
+    log_cmd(label, args)
+    proc = spawn(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    worker.track(proc)
     frozen = False
-    for line in text.splitlines():
-        if "freeze_start:" in line:
-            m = _FS_RE.search(line)
-            if m and float(m.group(1)) < 0.5:
-                frozen = True
-        elif "freeze_end:" in line and frozen:
-            m = _FE_RE.search(line)
-            if m:
-                return True, float(m.group(1)), True
-    return frozen, 0.0, False
-
-
-def detect_first_change(path: str) -> str:
-    """First real frame change as HH:MM:SS.mmm ('' if no ≥1s frozen intro).
-
-    Streams ffmpeg and stops the moment the first freeze_end is seen, so it
-    only decodes up to the first change instead of the whole file.
-    """
-    log_file("detect", path)
-    args = [FFMPEG, "-hide_banner", "-i", path,
-            "-vf", "freezedetect=n=-40dB:d=1", "-map", "0:v:0", "-f", "null", "-"]
-    log_cmd("detect", args)
-    proc = spawn(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    frozen = False
-    result = ""
     try:
-        assert proc.stderr is not None
         for line in proc.stderr:
-            if "freeze_start:" in line:
-                m = _FS_RE.search(line)
-                if m and float(m.group(1)) < 0.5:
-                    frozen = True
-            elif "freeze_end:" in line and frozen:
-                m = _FE_RE.search(line)
-                if m:
-                    result = seconds_to_time(float(m.group(1)))
-                    proc.kill()
-                    break
-        proc.wait()
+            if m := _FS_RE.search(line):
+                frozen = frozen or float(m.group(1)) < _INTRO_LATEST_START
+            elif frozen and (m := _FE_RE.search(line)):
+                return IntroFreeze(True, float(m.group(1)), False)
+            elif not frozen and (m := _PTS_RE.search(line)) \
+                    and float(m.group(1)) >= _INTRO_LATEST_START + _FREEZE_MIN:
+                return IntroFreeze(False, None, False)
+        return IntroFreeze(frozen, None, proc.wait() != 0 and not frozen)
     finally:
+        proc.kill()
+        proc.wait()
+        proc.stderr.close()
         _release(proc)
+
+
+def detect_first_change(path: str, worker: FfmpegThread) -> str:
+    """First real frame change as HH:MM:SS.mmm ('' if no ≥1s frozen intro)."""
+    log_file("detect", path)
+    freeze = find_intro_freeze(path, worker, "detect")
+    result = seconds_to_time(freeze.end) if freeze.end is not None else ""
     log(f"→ detect {os.path.basename(path)}: {result or 'no frozen intro'}")
     return result
 
@@ -470,81 +518,96 @@ def detect_first_change(path: str) -> str:
 # Trimming
 # --------------------------------------------------------------------------
 
+# Containers whose input seek keeps exact timestamps; TS and MPEG-PS drift by frames.
+_FAST_SEEK_EXTS = VIDEO_EXTS - {".ts", ".mpg", ".mpeg"}
+_SEEK_MARGIN = 30.0             # seconds decoded before an exact cut; > any sane GOP
+
+
 def build_trim_args(input_path: str, out_path: str, start: str, end: str,
                     encoder_mode: str) -> tuple[list[str], str]:
     """Return (ffmpeg_args, resolved_mode). end may be '' to trim to EOF."""
+    suffix = Path(out_path).suffix.lower()
     mode = encoder_mode
+    seek = copy_seek_point(input_path, start) if mode in ("smart", "copy") else None
     if mode == "smart":
-        mode = "copy" if start_on_keyframe(input_path, start) else smart_fallback_encoder()
+        mode = "copy" if seek else smart_fallback_encoder(suffix)
 
     if mode == "copy":
-        args = ["-y", "-ss", start]
+        args = ["-y", "-ss", seek or start]
         if end:
             args += ["-to", end]
-        args += ["-i", input_path, "-c", "copy", "-map", "0",
-                 "-avoid_negative_ts", "make_zero", out_path]
+        args += ["-i", input_path, "-map", "0", "-c", "copy"]
     else:
-        args = ["-y", "-i", input_path, "-ss", start]
+        # Jump close with a fast input seek, then cut exactly with an output seek.
+        skip = 0.0
+        if Path(input_path).suffix.lower() in _FAST_SEEK_EXTS:
+            skip = max(0.0, time_to_seconds(start) - _SEEK_MARGIN)
+        args = ["-y", "-ss", f"{skip:.3f}", "-i", input_path,
+                "-ss", f"{time_to_seconds(start) - skip:.3f}"]
         if end:
-            args += ["-to", end]
-        args += ["-c:v", mode] + quality_args(mode)
-        args += ["-c:a", "aac", "-b:a", "192k", "-map", "0",
-                 "-avoid_negative_ts", "make_zero", out_path]
+            args += ["-to", f"{time_to_seconds(end) - skip:.3f}"]
+        # Encode the first video stream only: cover art would fail as H.264.
+        args += ["-map", "0", "-c", "copy", "-c:v:0", mode] + quality_args(mode)
+        args += audio_args(suffix)
+    # -dn: camera telemetry / timecode tracks cannot be muxed and abort the trim.
+    args += ["-dn", "-avoid_negative_ts", "make_zero", out_path]
     return args, mode
 
 
 def trim_video(input_path: str, output_path: str, start: str, end: str,
                encoder_mode: str, replace_source: bool,
-               on_proc=None) -> tuple[bool, str]:
-    """Run ffmpeg to trim. Returns (success, message)."""
+               worker: FfmpegThread) -> tuple[bool, str]:
+    """Run ffmpeg to trim. Returns (success, message).
+
+    Always writes a temp file beside the target and swaps it in on success, so a
+    failed trim never damages an existing file.
+    """
     if not input_path or not os.path.exists(input_path):
         return False, "Input file not found"
-
-    if replace_source:
-        p = Path(input_path)
-        out_path = str(p.with_name(p.stem + ".vt_tmp" + p.suffix))
-    else:
+    if not replace_source:
         if not output_path:
             return False, "No output path specified"
-        if os.path.abspath(input_path) == os.path.abspath(output_path):
+        if os.path.exists(output_path) and os.path.samefile(input_path, output_path):
             return False, 'Output equals input — enable "Overwrite source" to replace it'
-        out_path = output_path
+
+    final = input_path if replace_source else output_path
+    p = Path(final)
+    tmp_path = str(p.with_name(p.stem + ".vt_tmp" + p.suffix))
 
     log_file("trim", input_path)
-    args, mode = build_trim_args(input_path, out_path, start, end, encoder_mode)
+    args, mode = build_trim_args(input_path, tmp_path, start, end, encoder_mode)
     log(f"  start={start} end={end or 'EOF'} mode={mode} "
         f"replace={replace_source}")
     full = [FFMPEG, "-hide_banner"] + args
     log_cmd("trim", full)
 
-    proc = spawn(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    if on_proc:
-        on_proc(proc)
+    try:
+        proc = spawn(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except OSError as e:
+        return False, f"Could not start ffmpeg: {e}"
+    worker.track(proc)
     try:
         out = proc.stdout.read() if proc.stdout else ""
         proc.wait()
     finally:
         _release(proc)
 
+    if worker.cancelled:
+        _silent_remove(tmp_path)
+        log(f"→ trim {os.path.basename(input_path)}: stopped")
+        return False, "Stopped"
     if proc.returncode != 0:
-        if replace_source:
-            _silent_remove(out_path)
+        _silent_remove(tmp_path)
         tail = out[-1500:] if len(out) > 1500 else out
         log(f"→ trim {os.path.basename(input_path)}: FAILED (exit {proc.returncode})")
         return False, f"ffmpeg error (exit {proc.returncode}):\n{tail}"
 
-    if not os.path.exists(out_path):
-        return False, "ffmpeg reported success but no output file was created"
-    size_mb = os.path.getsize(out_path) / (1024 * 1024)
-
-    final = out_path
-    if replace_source:
-        try:
-            os.replace(out_path, input_path)   # atomic on same filesystem
-        except OSError as e:
-            _silent_remove(out_path)
-            return False, f"Trim ok but could not replace source: {e}"
-        final = input_path
+    try:
+        size_mb = os.path.getsize(tmp_path) / (1024 * 1024)
+        os.replace(tmp_path, final)            # atomic on same filesystem
+    except OSError as e:
+        _silent_remove(tmp_path)
+        return False, f"Trim ok but could not write {final}: {e}"
 
     how = "lossless copy" if mode == "copy" else f"re-encoded ({mode})"
     verb = "Replaced source" if replace_source else "Saved"
@@ -563,33 +626,77 @@ def _silent_remove(path: str) -> None:
 # Background workers (QThread)
 # --------------------------------------------------------------------------
 
-class DetectThread(QThread):
+class FfmpegThread(QThread):
+    """A cancellable worker: subclasses implement work() and track() what they spawn."""
+
+    def __init__(self):
+        super().__init__()
+        self._cancel = threading.Event()
+        self._procs: set[subprocess.Popen] = set()
+        self._lock = threading.Lock()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel.is_set()
+
+    def track(self, proc: subprocess.Popen):
+        """Let cancel() kill proc, even if cancel() ran while it was starting."""
+        with self._lock:
+            self._procs = {p for p in self._procs if p.poll() is None} | {proc}
+            if self.cancelled:
+                proc.kill()
+
+    def cancel(self):
+        self._cancel.set()
+        with self._lock:
+            for p in self._procs:
+                p.kill()
+
+    def run(self):
+        register_worker(self)
+        try:
+            self.work()
+        finally:
+            unregister_worker(self)
+
+    def work(self):
+        raise NotImplementedError
+
+
+class EncoderThread(FfmpegThread):
+    done = pyqtSignal(list)
+
+    def work(self):
+        self.done.emit(available_encoders())
+
+
+class DetectThread(FfmpegThread):
     done = pyqtSignal(str)
 
     def __init__(self, path: str):
         super().__init__()
         self.path = path
 
-    def run(self):
+    def work(self):
         try:
-            self.done.emit(detect_first_change(self.path))
+            self.done.emit(detect_first_change(self.path, self))
         except Exception:
             self.done.emit("")
 
 
-class TrimThread(QThread):
+class TrimThread(FfmpegThread):
     done = pyqtSignal(bool, str)
 
     def __init__(self, **params):
         super().__init__()
         self.params = params
 
-    def run(self):
-        ok, msg = trim_video(**self.params)
+    def work(self):
+        ok, msg = trim_video(**self.params, worker=self)
         self.done.emit(ok, msg)
 
 
-class ScanThread(QThread):
+class ScanThread(FfmpegThread):
     progress = pyqtSignal(dict)
     finished_rows = pyqtSignal(list)
 
@@ -597,53 +704,29 @@ class ScanThread(QThread):
         super().__init__()
         self.folder = folder
         self.window = window
-        self._cancel = threading.Event()
-        self._procs: set[subprocess.Popen] = set()
-        self._lock = threading.Lock()
         self._done = 0
-
-    def cancel(self):
-        self._cancel.set()
-        with self._lock:
-            for p in list(self._procs):
-                try:
-                    p.kill()
-                except Exception:
-                    pass
 
     def _scan_one(self, path: str) -> dict:
         row = {"file": os.path.basename(path), "path": path,
                "frozen": False, "first_change": "", "freeze_sec": 0.0, "error": ""}
-        if self._cancel.is_set():
+        if self.cancelled:
             row["error"] = "stopped"
             return row
         log_file("scan", path)
-        args = [FFMPEG, "-hide_banner", "-i", path,
-                "-t", f"{self.window:.3f}", "-vf", "freezedetect=n=-40dB:d=1",
-                "-map", "0:v:0", "-an", "-f", "null", "-"]
-        log_cmd("scan", args)
-        proc = spawn(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        with self._lock:
-            self._procs.add(proc)
-        err = proc.stderr.read() if proc.stderr else ""
-        proc.wait()
-        with self._lock:
-            self._procs.discard(proc)
-        _release(proc)
+        freeze = find_intro_freeze(path, self, "scan", self.window)
 
-        if self._cancel.is_set():
+        if self.cancelled:
             row["error"] = "stopped"
             return row
-        if proc.returncode != 0 and "freeze" not in err:
+        if freeze.failed:
             row["error"] = "probe failed"
             return row
 
-        frozen, end, has_end = parse_initial_freeze(err)
-        if frozen:
+        if freeze.frozen:
             row["frozen"] = True
-            if has_end:
-                row["freeze_sec"] = end
-                row["first_change"] = seconds_to_time(end)
+            if freeze.end is not None:
+                row["freeze_sec"] = freeze.end
+                row["first_change"] = seconds_to_time(freeze.end)
             else:
                 row["freeze_sec"] = self.window
                 row["first_change"] = ">" + seconds_to_time(self.window)
@@ -651,17 +734,15 @@ class ScanThread(QThread):
             + (row["error"] or (f"frozen {row['first_change']}" if row["frozen"] else "no freeze")))
         return row
 
-    def run(self):
-        register_worker(self)
+    def work(self):
         try:
-            self._run()
-        finally:
-            unregister_worker(self)
-
-    def _run(self):
+            names = os.listdir(self.folder)
+        except OSError as e:            # share offline, no permission
+            self.finished_rows.emit([{"file": self.folder, "path": self.folder,
+                                      "error": e.strerror or str(e)}])
+            return
         files = sorted(
-            str(Path(self.folder) / e)
-            for e in os.listdir(self.folder)
+            str(Path(self.folder) / e) for e in names
             if (Path(self.folder) / e).is_file()
             and Path(e).suffix.lower() in VIDEO_EXTS
         )
@@ -671,7 +752,7 @@ class ScanThread(QThread):
             self.finished_rows.emit([])
             return
 
-        def work(idx: int, path: str):
+        def scan(idx: int, path: str):
             row = self._scan_one(path)
             rows[idx] = row
             with self._lock:
@@ -682,62 +763,43 @@ class ScanThread(QThread):
         with ThreadPoolExecutor(max_workers=min(6, (os.cpu_count() or 2))) as ex:
             futures = []
             for i, path in enumerate(files):
-                if self._cancel.is_set():
+                if self.cancelled:
                     break
-                futures.append(ex.submit(work, i, path))
+                futures.append(ex.submit(scan, i, path))
             for _ in as_completed(futures):
                 pass
 
         self.finished_rows.emit([r for r in rows if r])
 
 
-class BatchThread(QThread):
+class BatchThread(FfmpegThread):
     progress = pyqtSignal(dict)
     done = pyqtSignal(dict)
 
     def __init__(self, items: list[dict]):
         super().__init__()
         self.items = items
-        self._cancel = threading.Event()
-        self._proc: subprocess.Popen | None = None
-        self._lock = threading.Lock()
 
-    def cancel(self):
-        self._cancel.set()
-        with self._lock:
-            if self._proc:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
-
-    def _register(self, proc):
-        with self._lock:
-            self._proc = proc
-
-    def run(self):
-        register_worker(self)
+    def work(self):
         total = len(self.items)
         succeeded = failed = 0
         errors: list[str] = []
-        try:
-            for i, it in enumerate(self.items):
-                if self._cancel.is_set():
-                    break
-                ok, msg = trim_video(
-                    input_path=it["path"], output_path="", start=it["start"],
-                    end="", encoder_mode="smart", replace_source=True,
-                    on_proc=self._register,
-                )
-                if ok:
-                    succeeded += 1
-                else:
-                    failed += 1
-                    errors.append(f"{os.path.basename(it['path'])}: {msg}")
-                self.progress.emit({"done": i + 1, "total": total,
-                                    "file": os.path.basename(it["path"]), "success": ok})
-        finally:
-            unregister_worker(self)
+        for i, it in enumerate(self.items):
+            if self.cancelled:
+                break
+            ok, msg = trim_video(
+                input_path=it["path"], output_path="", start=it["start"],
+                end="", encoder_mode="smart", replace_source=True, worker=self,
+            )
+            if self.cancelled and not ok:
+                break
+            if ok:
+                succeeded += 1
+            else:
+                failed += 1
+                errors.append(f"{os.path.basename(it['path'])}: {msg}")
+            self.progress.emit({"done": i + 1, "total": total, "path": it["path"],
+                                "file": os.path.basename(it["path"]), "success": ok})
         self.done.emit({"total": total, "succeeded": succeeded,
                         "failed": failed, "errors": errors})
 
@@ -760,6 +822,7 @@ class ScanDialog(QDialog):
         self.rows = rows
         self.window = window
         self.batch: BatchThread | None = None
+        self.trimmed: set[Path] = set()
 
         v = QVBoxLayout(self)
 
@@ -861,6 +924,8 @@ class ScanDialog(QDialog):
                               else "Trim Selected (replace source)")
 
     def _on_double_click(self, row: int, _col: int):
+        if self.batch:
+            return
         r = self.rows[row]
         start = r["first_change"] if (r.get("frozen") and r.get("first_change")
                                       and not r["first_change"].startswith(">")) else ""
@@ -898,6 +963,18 @@ class ScanDialog(QDialog):
     def _on_batch_progress(self, p: dict):
         mark = "✓" if p["success"] else "✗"
         self.status.setText(f"Trimming {p['done']}/{p['total']}… last: {p['file']} {mark}")
+        if p["success"]:
+            self._mark_trimmed(p["path"])
+
+    def _mark_trimmed(self, path: str):
+        """Take a trimmed file out of the selection: trimming it again would cut content."""
+        self.trimmed.add(Path(path))
+        i = next(i for i, r in enumerate(self.rows) if r["path"] == path)
+        self.rows[i]["frozen"] = False
+        chk = self.table.item(i, 0)
+        chk.setCheckState(Qt.CheckState.Unchecked)
+        chk.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        self.table.item(i, 2).setText("Trimmed ✓")
 
     def _on_batch_done(self, res: dict):
         self.batch = None
@@ -909,11 +986,11 @@ class ScanDialog(QDialog):
         self.status.setText(msg)
         self._update_trim_btn()
 
-    def closeEvent(self, e):
+    def reject(self):                   # Esc and the window's close button
         if self.batch:
-            self.batch.cancel()
-            self.batch.wait(3000)
-        super().closeEvent(e)
+            self._stop_batch()          # stay open until the batch has stopped
+        else:
+            super().reject()
 
 
 # --------------------------------------------------------------------------
@@ -973,12 +1050,12 @@ class VideoTrim(QMainWindow):
 
         self.duration_ms = 0
         self.frame_ms = 33
-        self.info_duration_ms = 0
         self.encoders: list[dict] = []
         self.current_path = ""
         self.detect_thread: DetectThread | None = None
         self.trim_thread: TrimThread | None = None
         self.scan_thread: ScanThread | None = None
+        self.encoder_thread: EncoderThread | None = None
         self.log_window: LogWindow | None = None
 
         self._build_ui()
@@ -1173,13 +1250,19 @@ class VideoTrim(QMainWindow):
     # ---- Encoders --------------------------------------------------------
 
     def _load_encoders(self):
-        self.encoders = available_encoders()
-        self.combo.clear()
         self.combo.addItem("Smart (recommended — lossless when possible)", "smart")
         self.combo.addItem("Stream Copy (fast, no re-encoding)", "copy")
-        for e in self.encoders:
+        # Off until the encoder tests end: killing one would hide a working encoder.
+        self.stop_all_btn.setEnabled(False)
+        self.encoder_thread = EncoderThread()
+        self.encoder_thread.done.connect(self._on_encoders)
+        self.encoder_thread.start()
+
+    def _on_encoders(self, encoders: list):
+        self.encoders = encoders
+        for e in encoders:
             self.combo.addItem(e["label"], e["encoder"])
-        self._update_hint()
+        self.stop_all_btn.setEnabled(True)
 
     def _update_hint(self):
         val = self.combo.currentData()
@@ -1187,7 +1270,7 @@ class VideoTrim(QMainWindow):
             self.hint.setText("Lossless copy when start is on a keyframe; else a near-lossless "
                               "hardware re-encode for a frame-accurate cut")
         elif val == "copy":
-            self.hint.setText("Fastest — cuts on nearest keyframe, no quality loss")
+            self.hint.setText("Fastest — starts at the keyframe before Start, no quality loss")
         else:
             e = next((x for x in self.encoders if x["encoder"] == val), None)
             self.hint.setText(e["hint"] if e else "")
@@ -1209,6 +1292,8 @@ class VideoTrim(QMainWindow):
             self.load_video(path)
 
     def load_video(self, path: str, preset_start: str = ""):
+        if self.detect_thread:
+            self.detect_thread.cancel()     # its result belongs to the previous file
         self.current_path = path
         self.file_path.setText(path)
         self._show_status("", "")
@@ -1224,7 +1309,7 @@ class VideoTrim(QMainWindow):
         self.info_label.setText(f"Format: {info['format']} | Video: {info['vcodec']}{audio}")
         if info["fps"] > 0:
             self.frame_ms = max(1, round(1000 / info["fps"]))
-        self.info_duration_ms = info["duration_ms"]
+        self._set_duration(info["duration_ms"])     # preview may never report one
 
         self.player.setSource(QUrl.fromLocalFile(path))
         if Path(path).suffix.lower() not in PREVIEWABLE:
@@ -1233,19 +1318,23 @@ class VideoTrim(QMainWindow):
         self.output_path.setText(str(Path(path).with_name(Path(path).stem + "_trimmed" + Path(path).suffix)))
         self._set_controls_enabled(True)
 
-        if preset_start:
-            self.start_in.setText(preset_start)
-        self._on_times_changed()
+        # Always reset the range: the previous file's end would cut this one short.
+        self.start_in.setText(preset_start or ms_to_time(0))
+        self.end_in.setText(ms_to_time(info["duration_ms"]))
 
     # ---- Player events ---------------------------------------------------
 
     def _on_duration(self, ms: int):
-        self.duration_ms = ms if ms > 0 else self.info_duration_ms
-        self.slider.setRange(0, self.duration_ms)
-        self.total_label.setText(ms_to_time(self.duration_ms))
-        if time_to_ms(self.end_in.text()) <= 0 or self.end_in.text() == "00:00:00.000":
-            self.end_in.setText(ms_to_time(self.duration_ms))
-        self._on_times_changed()
+        if ms <= 0:                     # source cleared or not previewable
+            return
+        self._set_duration(ms)
+        if time_to_ms(self.end_in.text()) <= 0:     # ffprobe knew no duration
+            self.end_in.setText(ms_to_time(ms))
+
+    def _set_duration(self, ms: int):
+        self.duration_ms = ms
+        self.slider.setRange(0, ms)
+        self.total_label.setText(ms_to_time(ms))
 
     def _on_position(self, ms: int):
         if self._dragging:
@@ -1313,7 +1402,9 @@ class VideoTrim(QMainWindow):
     def _on_detect_done(self, ts: str):
         self.detect_btn.setEnabled(True)
         self.detect_btn.setText("Detect Start")
-        if ts:
+        if self.detect_thread.cancelled:
+            self._show_status("Detection stopped.", "")
+        elif ts:
             self.start_in.setText(ts)
             self.player.setPosition(time_to_ms(ts))
             self._show_status("First frame change at " + ts + " — start set", "success")
@@ -1339,6 +1430,8 @@ class VideoTrim(QMainWindow):
         inp = self.current_path
         replace = self.overwrite.isChecked()
         out = self.output_path.text().strip()
+        if self.trim_thread and self.trim_thread.isRunning():
+            self._show_status("A trim is still running.", "error"); return
         if not inp:
             self._show_status("Select a valid input file.", "error"); return
         if not replace and not out:
@@ -1363,6 +1456,8 @@ class VideoTrim(QMainWindow):
                 return
 
         self.player.pause()
+        if replace:
+            self.player.setSource(QUrl())   # Windows cannot replace a file that is open
         self.trim_btn.setEnabled(False)
         self._show_status("Trimming…", "")
         self.trim_thread = TrimThread(
@@ -1370,29 +1465,24 @@ class VideoTrim(QMainWindow):
             start=ms_to_time(s), end=ms_to_time(e),
             encoder_mode=self.combo.currentData(), replace_source=replace,
         )
-        self._trim_replaced = replace
+        self._replaced_path = inp if replace else ""
         self.trim_thread.done.connect(self._on_trim_done)
         self.trim_thread.start()
 
     def _on_trim_done(self, ok: bool, msg: str):
         self.trim_btn.setEnabled(True)
+        if self.current_path == self._replaced_path:
+            if ok:
+                self.load_video(self.current_path)
+            else:
+                self.player.setSource(QUrl.fromLocalFile(self.current_path))
         self._show_status(msg, "success" if ok else "error")
-        if ok and self._trim_replaced:
-            self.player.setSource(QUrl())
-            self.player.setSource(QUrl.fromLocalFile(self.current_path))
 
     # ---- Global stop -----------------------------------------------------
 
     def _stop_all(self):
+        # Each worker's done handler re-enables its own buttons once it has ended.
         n = stop_all()
-        if self.scan_thread:
-            self.scan_thread.cancel()
-        # Re-enable anything that may be left disabled by an aborted op.
-        self.trim_btn.setEnabled(True)
-        self.scan_btn.setEnabled(True)
-        self.scan_stop.setEnabled(False)
-        self.detect_btn.setEnabled(True)
-        self.detect_btn.setText("Detect Start")
         self._show_status(f"Stopped — killed {n} ffmpeg process(es).", "error")
 
     # ---- Folder scan -----------------------------------------------------
@@ -1441,7 +1531,14 @@ class VideoTrim(QMainWindow):
         self.scan_status.setText(f"{len(rows)} file(s) — {frozen_n} with a frozen intro (first {win}s).")
         dlg = ScanDialog(rows, float(win), self)
         dlg.load_file.connect(self.load_video)
+        self.player.setSource(QUrl())       # Windows cannot replace a file that is open
         dlg.exec()
+        dlg.deleteLater()
+        if self.current_path and self.player.source().isEmpty():
+            if Path(self.current_path) in dlg.trimmed:
+                self.load_video(self.current_path)
+            else:
+                self.player.setSource(QUrl.fromLocalFile(self.current_path))
 
     # ---- Status ----------------------------------------------------------
 
@@ -1451,11 +1548,11 @@ class VideoTrim(QMainWindow):
         self.status.setText(msg)
 
     def closeEvent(self, e):
-        for t in (self.scan_thread, self.trim_thread, self.detect_thread):
-            if t and t.isRunning():
-                if hasattr(t, "cancel"):
-                    t.cancel()
-                t.wait(2000)
+        stop_all()
+        for t in (self.encoder_thread, self.scan_thread, self.trim_thread, self.detect_thread):
+            if t:
+                t.wait(5000)
+        self.player.setSource(QUrl())   # Qt can deadlock destroying a loaded player
         super().closeEvent(e)
 
 
