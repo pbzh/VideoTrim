@@ -7,6 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 A single-file desktop video trimmer that wraps `ffmpeg`/`ffprobe`:
 
 - `videotrim.py` — Python + PyQt6 (~1600 lines), macOS + Windows
+- `tests/` — pytest suite
+- `HANDOFF.md` — current state, open checks and ideas
 
 ## Commands
 
@@ -40,7 +42,7 @@ python -m pytest tests/test_engine.py -k smart
 **Smart mode** — `build_trim_args()` resolves `smart` to `copy` when `copy_seek_point()` finds a `-ss` value whose stream copy really begins at the requested start (±10 ms). It asks ffmpeg itself (one-packet `framecrc` copy) and tries a few seek points slightly past the start, because ffmpeg otherwise lands one GOP early (ms rounding; dts-indexed containers like MKV). Otherwise `smart_fallback_encoder(suffix)`: first working H.264 hardware encoder, else `libx264`; `libvpx-vp9` for WebM.
 
 **Trim ffmpeg args** — two distinct paths in `build_trim_args()`:
-- **Copy mode**: `-ss`/`-to` *before* `-i` (input seeking) → fast, cuts to nearest keyframe, `-c copy`.
+- **Copy mode**: `-ss`/`-to` *before* `-i` (input seeking) → fast, starts at the keyframe before the start time unless `copy_seek_point()` found an exact one.
 - **Re-encode mode**: a fast input seek to 30 s before the start, then `-ss`/`-to` *after* `-i` (output seeking) → frame-accurate without decoding from 0. TS and MPEG-PS skip the input seek (`_FAST_SEEK_EXTS`): it shifts their cut by a few frames. Audio re-encoded, see `audio_args()`.
 - Both use `-map 0 -c copy -dn` and `-avoid_negative_ts make_zero`; re-encode overrides only `-c:v:0` and the audio codec, so subtitles are copied and data tracks (telemetry) are dropped. `end` may be `''` to trim to EOF.
 
@@ -57,5 +59,5 @@ python -m pytest tests/test_engine.py -k smart
 
 ## Conventions
 - `.gitattributes` enforces **LF line endings repo-wide** — do not introduce CRLF.
-- Times in the UI/params are `HH:MM:SS.mmm` (millisecond precision), passed straight to ffmpeg `-ss`/`-to`.
+- Times in the UI/params are `HH:MM:SS.mmm` (millisecond precision), passed to ffmpeg `-ss`/`-to`; exact cuts convert them to seconds relative to the coarse seek.
 - Output filename auto-derived with `_trimmed` suffix; existing-file overwrite is confirmed in the UI. Every trim writes a `.vt_tmp` file beside the target first, then swaps it in on success.

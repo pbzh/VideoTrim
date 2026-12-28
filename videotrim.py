@@ -5,7 +5,7 @@ Minimal-quality-loss trimming built on ffmpeg:
   * Smart mode      — lossless stream-copy when the cut is on a keyframe,
                       otherwise a frame-accurate near-lossless re-encode.
   * Stream Copy     — instant, lossless, keyframe-aligned.
-  * VideoToolbox    — hardware H.264 / HEVC, frame-accurate, near-lossless.
+  * Hardware        — H.264 / HEVC / AV1 re-encode, frame-accurate, near-lossless.
 
 Hardware encoders are auto-detected per machine: Apple VideoToolbox on macOS,
 AMD AMF on Windows (software x264 is the fallback).

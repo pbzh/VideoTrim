@@ -6,10 +6,13 @@ A simple, fast desktop video trimmer built with **Python + PyQt6** (`videotrim.p
 
 - **Video preview** with built-in player, scrub bar, and frame-stepping controls
 - **Millisecond-precision** trim range with manual entry or set-from-playhead buttons
-- **Smart mode** (default) — lossless stream-copy when the start is on a keyframe, otherwise a frame-accurate near-lossless hardware re-encode
+- **Smart mode** (default) — lossless stream-copy when the start is on a keyframe, otherwise a frame-accurate near-lossless re-encode, in hardware when available
 - **Stream copy mode** — instant, lossless trimming with no re-encoding (starts at the keyframe before Start)
 - **Hardware-accelerated encoding** — frame-accurate trimming using Apple VideoToolbox (H.264, HEVC) or AMD AMF (H.264, HEVC, AV1)
 - **Cross-platform** — runs on macOS (ARM and Intel) and Windows
+- **Detect Start** — finds the end of a frozen intro (1 s or longer) and sets it as the start
+- **Folder Freeze Scan** — checks every video in a folder for a frozen intro and batch-trims the ones you select
+- **ffmpeg log** (View menu, Ctrl+L) and **Stop All ffmpeg**
 - Displays video format, codec, and audio information
 - Auto-generates output filename (`_trimmed` suffix)
 - Overwrite confirmation for existing files
@@ -47,6 +50,9 @@ python videotrim.py
 pip install pytest
 python -m pytest
 ```
+
+The suite also runs on macOS in GitHub Actions for every pull request. It always uses
+software encoding, so hardware encoders need a manual check.
 
 ---
 
@@ -129,14 +135,29 @@ The installer layout is defined in [`installer.iss`](installer.iss); bump
    - `<` / `>` to step by one frame
    - Drag the scrub bar to seek
 3. Click **Set Start** / **Set End** to capture trim points from the current playhead position, or type times directly in the `HH:MM:SS.mmm` fields
+   - **Detect Start** skips a frozen intro
 4. Choose an encoding mode:
+   - **Smart** — lossless when the start is on a keyframe, otherwise an exact re-encode
    - **Stream Copy** — fastest, no quality loss, but starts at the keyframe before Start
    - **H.264 / HEVC (VideoToolbox)** — hardware-accelerated, frame-accurate *(macOS)*
    - **H.264 / HEVC / AV1 (AMD AMF)** — hardware-accelerated, frame-accurate *(AMD GPU)*
 
    Hardware encoding options are auto-detected at startup and only shown when your system supports them.
-5. Optionally change the output path
+5. Optionally change the output path, or tick **Overwrite source** to replace the opened file
 6. Click **Trim Video**
+
+The result is written to a temporary file first, so a failed or stopped trim leaves
+existing files untouched.
+
+### Folder Freeze Scan
+
+1. Set how many seconds of each video to check, then click **Scan Folder…**
+2. Files with a frozen intro are listed first and ticked. A time like `>00:00:10.000`
+   means still frozen where the check stopped: scan again with more seconds
+3. **Trim Selected** cuts each ticked file from the detected start to its end and
+   **replaces the original**. This cannot be undone.
+
+Double-click a row to open that file in the main window instead.
 
 > **Note:** If the built-in preview shows an error (e.g. HEVC on Windows without
 > the HEVC Video Extensions codec pack), the status bar will say so but trimming
@@ -158,6 +179,13 @@ MP4, MKV, AVI, MOV, TS, FLV, WMV, WebM, M4V, MPG, MPEG, 3GP — any format suppo
 **Stream copy** places `-ss` before `-i` (input seeking) for maximum speed. **Re-encode modes** jump to 30 s before the start, then place `-ss` after `-i` (output seeking) for frame-accurate cuts.
 
 Hardware encoders are auto-detected at startup: each one your ffmpeg build lists is test-run on a few blank frames, and only those that work on your GPU are shown. Smart mode falls back to software x264 (VP9 for WebM) when none does.
+
+What a re-encode keeps:
+
+- **Audio** is re-encoded to AAC (Opus for WebM, AC-3 for MPG/MPEG)
+- **Subtitles** are copied
+- **Cover art** is lost when the cut starts after 0
+- **Data tracks** such as camera telemetry are dropped, also in stream copy
 
 ### AMD AMF requirements (Windows)
 
