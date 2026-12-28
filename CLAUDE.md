@@ -23,7 +23,7 @@ python videotrim.py
 ./build-macos.sh        # -> build/macos-python/dist/VideoTrim.app
 .\build-installer.ps1   # -> build\installer\VideoTrim-Setup-<version>.exe (Inno Setup, installer.iss; -Version, default 1.0.0)
 ```
-Both build scripts require `ffmpeg`/`ffprobe` on PATH; they locate them via `Get-Command`/`command -v` and bundle them at the bundle root (`sys._MEIPASS`: `_internal\` on Windows, `Contents/Frameworks` on macOS) with `--add-binary "<path>;."` (`:` separator on macOS). `find_tool()` and the checks in `release.yml` depend on that flat layout — change them together. On Windows, PATH must lead to the real `ffmpeg.exe`, not a Chocolatey launcher stub.
+Both build scripts require `ffmpeg`/`ffprobe` on PATH; they locate them via `Get-Command`/`command -v` and bundle them. Windows: at the bundle root (`_internal\`) with `--add-binary`. macOS: in `Contents/Frameworks/ffmpeg-bin`, with their own libraries (collected by `delocate`), because PyQt6 ships ffmpeg libraries with the same names and mixing them crashes ffmpeg. `find_tool()` and the checks in `release.yml` depend on these locations — change them together. On Windows, PATH must lead to the real `ffmpeg.exe`, not a Chocolatey launcher stub.
 
 **Releases** — `.github/workflows/release.yml` runs both scripts, starts the built apps, and for a `v*` tag creates a draft release. The macOS job uses the oldest runner on purpose: Homebrew's ffmpeg sets the minimum macOS version.
 

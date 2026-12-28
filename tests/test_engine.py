@@ -1,6 +1,7 @@
 """Trimming and freeze detection, checked against real ffmpeg output."""
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -223,3 +224,12 @@ def test_unreadable_file_is_a_failure_not_no_freeze(tmp_path, worker):
     bad = tmp_path / "freeze.mp4"
     bad.write_text("not a video")
     assert videotrim.find_intro_freeze(str(bad), worker, "test").failed
+
+
+@pytest.mark.parametrize("folder", [".", "ffmpeg-bin"], ids=["windows", "macos"])
+def test_bundled_ffmpeg_wins_over_path(tmp_path, monkeypatch, folder):
+    tool = tmp_path / folder / ("ffmpeg" + videotrim._EXE)
+    tool.parent.mkdir(exist_ok=True)
+    tool.touch()
+    monkeypatch.setattr(videotrim.sys, "_MEIPASS", str(tmp_path), raising=False)
+    assert Path(videotrim.find_tool("ffmpeg")) == tool

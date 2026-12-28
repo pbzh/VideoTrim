@@ -101,7 +101,8 @@ def icon_path() -> str:
 
 def find_tool(base_name: str) -> str:
     name = base_name + _EXE
-    for base in (_app_dir(), Path(getattr(sys, "_MEIPASS", _app_dir()))):
+    bundle = Path(getattr(sys, "_MEIPASS", _app_dir()))
+    for base in (_app_dir(), bundle, bundle / "ffmpeg-bin"):    # last: macOS app
         cand = base / name
         if cand.exists():
             return str(cand)

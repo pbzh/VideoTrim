@@ -96,7 +96,7 @@ the `_internal\` directory alongside it must stay together.
 **Requirements:** Python 3.10+, PyInstaller, ffmpeg via Homebrew
 
 ```bash
-pip3 install PyQt6 pyinstaller
+pip3 install PyQt6 pyinstaller delocate
 brew install ffmpeg
 ```
 

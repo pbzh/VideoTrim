@@ -78,7 +78,7 @@ jobs:
       - name: Install build tools
         run: |
           brew install ffmpeg
-          python -m pip install PyQt6 pyinstaller
+          python -m pip install PyQt6 pyinstaller delocate
           mkdir -p "$RUNNER_TEMP/bin" && ln -s "$(which python)" "$RUNNER_TEMP/bin/python3"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Build app
@@ -88,6 +88,7 @@ jobs:
           ditto -c -k --keepParent build/macos-python/dist/VideoTrim.app \
             "build/release/VideoTrim-${VERSION#v}-macOS-AppleSilicon.zip"
       - name: Unpack it and check that it works
+        shell: bash             # adds pipefail
         run: |
           ditto -x -k build/release/*.zip "$RUNNER_TEMP/unpacked"
           app="$RUNNER_TEMP/unpacked/VideoTrim.app"
@@ -97,9 +98,9 @@ jobs:
             echo "The app still needs Homebrew libraries" >&2; exit 1
           fi
           test -f "$app/Contents/Resources/LICENSE"
-          bin="$app/Contents/Frameworks"
-          env -i "$bin/ffprobe" -hide_banner -version | head -n 1
+          bin="$app/Contents/Frameworks/ffmpeg-bin"
           env -i "$bin/ffmpeg" -v error -f lavfi -i testsrc2=d=1 -c:v libx264 "$RUNNER_TEMP/t.mp4"
+          env -i "$bin/ffprobe" -v error -show_entries stream=codec_name -of csv=p=0 "$RUNNER_TEMP/t.mp4" | grep -x h264
           env -i HOME="$HOME" "$app/Contents/MacOS/VideoTrim" & pid=$!
           sleep 20
           kill "$pid"           # fails if the app already exited
