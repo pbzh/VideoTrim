@@ -4,7 +4,10 @@
 ; produced by build-windows.ps1.
 
 #define AppName "VideoTrim"
-#define AppVersion "1.0.0"
+; build-installer.ps1 -Version overrides this.
+#ifndef AppVersion
+  #define AppVersion "1.0.0"
+#endif
 #define AppPublisher "pblab"
 #define AppExeName "VideoTrim.exe"
 #define DistDir "build\windows-python\dist\VideoTrim"

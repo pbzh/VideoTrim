@@ -1,0 +1,137 @@
+# Builds the Windows installer and the macOS app.
+# - Pushing a tag like v1.2.0 also creates a DRAFT release with both attached.
+#   Nothing is public until someone publishes that draft on GitHub.
+# - Changing a build file, or "Run workflow", only builds, as downloadable artifacts.
+name: Release builds
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["**"]
+    paths:
+      - .github/workflows/release.yml
+      - build-*.ps1
+      - build-macos.sh
+      - installer.iss
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0' }}
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install build tools
+        run: |
+          choco install ffmpeg innosetup --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -m pip install PyQt6 pyinstaller
+          # Chocolatey's bin folder only holds launcher stubs; bundle the real files.
+          $real = Get-ChildItem "$env:ChocolateyInstall\lib\ffmpeg*" -Recurse -Filter ffprobe.exe |
+            Sort-Object Length -Descending | Select-Object -First 1
+          if (-not $real -or $real.Length -lt 20MB) { throw "Real ffprobe.exe not found" }
+          $real.DirectoryName | Out-File $env:GITHUB_PATH -Append
+      - name: Build installer
+        run: .\build-installer.ps1 -Version $env:VERSION.TrimStart('v')
+      - name: Install it and check that it works
+        run: |
+          $setup = Get-Item build\installer\*.exe
+          $dir = "$env:RUNNER_TEMP\VideoTrim"
+          $p = Start-Process $setup.FullName "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer failed: $($p.ExitCode)" }
+          $env:PATH = "$env:SystemRoot\System32"
+          & "$dir\_internal\ffprobe.exe" -hide_banner -version | Select-Object -First 1
+          & "$dir\_internal\ffmpeg.exe" -v error -f lavfi -i testsrc2=d=1 -c:v libx264 "$env:RUNNER_TEMP\t.mp4"
+          if ($LASTEXITCODE -ne 0) { throw "Bundled ffmpeg cannot encode" }
+          $app = Start-Process "$dir\VideoTrim.exe" -PassThru
+          Start-Sleep 20
+          $app.Refresh()
+          if ($app.HasExited) { throw "App exited: $($app.ExitCode)" }
+          if ($app.MainWindowTitle -ne "VideoTrim") { throw "Window: '$($app.MainWindowTitle)'" }
+          Stop-Process $app
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: build/installer/*.exe
+          if-no-files-found: error
+
+  macos:
+    # Homebrew's ffmpeg needs the macOS version it was built for, or newer, so this
+    # is the oldest runner available. It decides which Macs the app runs on.
+    runs-on: macos-15           # Apple Silicon
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install build tools
+        run: |
+          brew install ffmpeg
+          python -m pip install PyQt6 pyinstaller
+          mkdir -p "$RUNNER_TEMP/bin" && ln -s "$(which python)" "$RUNNER_TEMP/bin/python3"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Build app
+        run: |
+          ./build-macos.sh
+          mkdir -p build/release
+          ditto -c -k --keepParent build/macos-python/dist/VideoTrim.app \
+            "build/release/VideoTrim-${VERSION#v}-macOS-AppleSilicon.zip"
+      - name: Unpack it and check that it works
+        run: |
+          ditto -x -k build/release/*.zip "$RUNNER_TEMP/unpacked"
+          app="$RUNNER_TEMP/unpacked/VideoTrim.app"
+          codesign --verify --deep --strict "$app"
+          if find "$app" -type f \( -name '*.dylib' -o -perm -u+x \) -exec otool -L {} + \
+              | grep -E '^\s+(/opt/homebrew|/usr/local)'; then
+            echo "The app still needs Homebrew libraries" >&2; exit 1
+          fi
+          bin="$app/Contents/Frameworks"
+          env -i "$bin/ffprobe" -hide_banner -version | head -n 1
+          env -i "$bin/ffmpeg" -v error -f lavfi -i testsrc2=d=1 -c:v libx264 "$RUNNER_TEMP/t.mp4"
+          env -i HOME="$HOME" "$app/Contents/MacOS/VideoTrim" & pid=$!
+          sleep 20
+          kill "$pid"           # fails if the app already exited
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: build/release/*.zip
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cat > notes.md <<'EOF'
+          ## Download
+          - **Windows 10/11:** the `Setup` file. If SmartScreen warns, choose *More info*, then *Run anyway*.
+          - **macOS 15 or newer, Apple Silicon:** the `macOS` zip. Unpack it and move VideoTrim to Applications. If macOS blocks it, use *System Settings > Privacy & Security > Open Anyway*.
+
+          The apps are not signed, which is why both systems warn. ffmpeg is included.
+
+          ## Included software
+          [FFmpeg](https://ffmpeg.org/download.html) (GPL build), [PyQt6](https://www.riverbankcomputing.com/software/pyqt/) (GPL v3) and [Qt](https://www.qt.io/) (LGPL v3).
+          EOF
+          gh release create "$VERSION" files/* --draft --verify-tag \
+            --title "VideoTrim ${VERSION#v}" --notes-file notes.md --generate-notes
