@@ -30,6 +30,7 @@ python3 -m PyInstaller --noconfirm --windowed --onedir --name VideoTrim \
   --add-binary "${FFMPEG}:." \
   --add-binary "${FFPROBE}:." \
   --add-data "$ROOT/assets/icon.png:." \
+  --add-data "$ROOT/LICENSE:." \
   --osx-bundle-identifier com.pblab.videotrim \
   videotrim.py
 

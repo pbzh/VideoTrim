@@ -213,4 +213,11 @@ What a re-encode keeps:
 
 ## License
 
-See [LICENSE](LICENSE) for details.
+Copyright (C) 2026 pbzh
+
+VideoTrim is free software under the [GNU General Public License v3.0](LICENSE) or, at your
+option, any later version. It comes without any warranty.
+
+The downloadable apps include [FFmpeg](https://ffmpeg.org/) (GPL build),
+[PyQt6](https://www.riverbankcomputing.com/software/pyqt/) (GPL v3) and
+[Qt](https://www.qt.io/) (LGPL v3).

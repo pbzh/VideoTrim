@@ -49,6 +49,7 @@ jobs:
           $p = Start-Process $setup.FullName "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=$dir" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Installer failed: $($p.ExitCode)" }
           $env:PATH = "$env:SystemRoot\System32"
+          if (-not (Test-Path "$dir\_internal\LICENSE")) { throw "LICENSE is missing" }
           & "$dir\_internal\ffprobe.exe" -hide_banner -version | Select-Object -First 1
           & "$dir\_internal\ffmpeg.exe" -v error -f lavfi -i testsrc2=d=1 -c:v libx264 "$env:RUNNER_TEMP\t.mp4"
           if ($LASTEXITCODE -ne 0) { throw "Bundled ffmpeg cannot encode" }
@@ -95,6 +96,7 @@ jobs:
               | grep -E '^\s+(/opt/homebrew|/usr/local)'; then
             echo "The app still needs Homebrew libraries" >&2; exit 1
           fi
+          test -f "$app/Contents/Resources/LICENSE"
           bin="$app/Contents/Frameworks"
           env -i "$bin/ffprobe" -hide_banner -version | head -n 1
           env -i "$bin/ffmpeg" -v error -f lavfi -i testsrc2=d=1 -c:v libx264 "$RUNNER_TEMP/t.mp4"
@@ -130,8 +132,10 @@ jobs:
 
           The apps are not signed, which is why both systems warn. ffmpeg is included.
 
-          ## Included software
-          [FFmpeg](https://ffmpeg.org/download.html) (GPL build), [PyQt6](https://www.riverbankcomputing.com/software/pyqt/) (GPL v3) and [Qt](https://www.qt.io/) (LGPL v3).
+          ## License
+          VideoTrim is free software under the GNU GPL v3 or later. The source code is attached below.
+
+          Included software:           [FFmpeg](https://ffmpeg.org/download.html) (GPL build), [PyQt6](https://www.riverbankcomputing.com/software/pyqt/) (GPL v3) and [Qt](https://www.qt.io/) (LGPL v3).
           EOF
           gh release create "$VERSION" files/* --draft --verify-tag \
             --title "VideoTrim ${VERSION#v}" --notes-file notes.md --generate-notes
