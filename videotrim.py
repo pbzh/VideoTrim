@@ -33,6 +33,7 @@ import shlex
 import shutil
 import threading
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -42,7 +43,7 @@ from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QDialog, QVBoxLayout, QHBoxLayout,
-    QGridLayout, QLabel, QPushButton, QLineEdit, QComboBox, QCheckBox,
+    QLabel, QPushButton, QLineEdit, QComboBox, QCheckBox,
     QSlider, QSpinBox, QFileDialog, QMessageBox, QPlainTextEdit, QFrame,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QSizePolicy,
 )
@@ -190,7 +191,14 @@ _WORKERS_LOCK = threading.Lock()
 
 
 def spawn(args: list[str], **kw) -> subprocess.Popen:
-    """Start a tracked subprocess so Stop All can kill it."""
+    """Start a tracked subprocess so Stop All can kill it.
+
+    ffmpeg prints UTF-8 plus raw metadata bytes, so never decode with the locale
+    codec. stdin is closed because ffmpeg treats a typed "q" as "quit, success".
+    """
+    kw.setdefault("stdin", subprocess.DEVNULL)
+    kw.setdefault("encoding", "utf-8")
+    kw.setdefault("errors", "replace")
     if _NO_WINDOW:
         kw.setdefault("creationflags", _NO_WINDOW)
     p = subprocess.Popen(args, **kw)
@@ -237,9 +245,12 @@ def stop_all() -> int:
 
 def run(args: list[str], timeout: float | None = None,
         label: str = "cmd") -> subprocess.CompletedProcess:
-    """Run a tracked command, capturing text output; never raises on non-zero."""
+    """Run a tracked command, capturing text output; failure is a non-zero returncode."""
     log_cmd(label, args)
-    p = spawn(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        p = spawn(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:                # ffmpeg/ffprobe not installed
+        return subprocess.CompletedProcess(args, 127, "", str(e))
     try:
         out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -354,11 +365,28 @@ _HW_ENCODERS = [
 ]
 
 
+def _encoder_works(encoder: str) -> bool:
+    """Encode a few blank frames: the only reliable test for GPU and driver support."""
+    cp = run([FFMPEG, "-hide_banner", "-v", "error",
+              "-f", "lavfi", "-i", "color=s=640x480:r=30", "-frames:v", "5",
+              "-c:v", encoder, *quality_args(encoder), "-f", "null", "-"],
+             timeout=15, label="encoder test")
+    return cp.returncode == 0
+
+
+@lru_cache(maxsize=1)
 def available_encoders() -> list[dict]:
-    cp = run([FFMPEG, "-hide_banner", "-encoders"], label="encoders")
-    out = cp.stdout or ""
+    """Hardware encoders that work on this machine.
+
+    `ffmpeg -encoders` lists what the build was compiled with, not what the GPU
+    supports, so every listed encoder is also tried.
+    """
+    listed = run([FFMPEG, "-hide_banner", "-encoders"], label="encoders").stdout
+    candidates = [e for e in _HW_ENCODERS if e[1] in listed]
+    with ThreadPoolExecutor(max_workers=len(_HW_ENCODERS)) as ex:
+        works = list(ex.map(_encoder_works, [enc for (_, enc, _) in candidates]))
     return [{"label": lbl, "encoder": enc, "hint": hint}
-            for (lbl, enc, hint) in _HW_ENCODERS if enc in out]
+            for (lbl, enc, hint), ok in zip(candidates, works) if ok]
 
 
 def quality_args(encoder: str) -> list[str]:
@@ -368,38 +396,63 @@ def quality_args(encoder: str) -> list[str]:
         return ["-rc", "cqp", "-qp_i", "16", "-qp_p", "16", "-quality", "quality"]
     if "libx26" in encoder:
         return ["-crf", "16", "-preset", "medium"]
+    if "libvpx" in encoder:             # constant quality, lower = better
+        return ["-crf", "18", "-b:v", "0", "-row-mt", "1", "-cpu-used", "4"]
     return []
 
 
-def smart_fallback_encoder() -> str:
-    """Best available HW encoder for a frame-accurate re-encode, by platform."""
-    out = (run([FFMPEG, "-hide_banner", "-encoders"], label="encoders").stdout or "")
-    prefer = ["h264_videotoolbox"] if sys.platform == "darwin" else ["h264_amf"]
-    for enc in prefer:
-        if enc in out:
-            return enc
+def audio_args(suffix: str) -> list[str]:
+    """Audio encoder for a re-encode; WebM and MPEG-PS cannot hold AAC."""
+    if suffix == ".webm":
+        return ["-c:a", "libopus", "-b:a", "192k"]
+    if suffix in (".mpg", ".mpeg"):
+        return ["-c:a", "ac3", "-b:a", "448k"]
+    return ["-c:a", "aac", "-b:a", "192k"]
+
+
+def smart_fallback_encoder(suffix: str) -> str:
+    """Best encoder on this machine for a frame-accurate re-encode into `suffix`."""
+    if suffix == ".webm":               # WebM cannot hold H.264
+        return "libvpx-vp9"
+    for e in available_encoders():
+        if e["encoder"].startswith("h264_"):
+            return e["encoder"]
     return "libx264"
 
 
-def start_on_keyframe(path: str, start_time: str) -> bool:
+_TB_RE = re.compile(r"^#tb 0: (\d+)/(\d+)", re.M)
+_PKT_RE = re.compile(r"^0,\s*-?\d+,\s*(-?\d+)", re.M)      # stream, dts, pts
+
+
+def _copy_start(path: str, seek: float) -> float | None:
+    """Time of the first video packet ffmpeg emits when stream-copying from `seek`."""
+    cp = run([FFMPEG, "-hide_banner", "-v", "error", "-ss", f"{seek:.3f}", "-i", path,
+              "-map", "0:v:0", "-c", "copy", "-frames:v", "1", "-f", "framecrc", "-"],
+             label="keyframe")
+    timebase = _TB_RE.search(cp.stdout)
+    packet = _PKT_RE.search(cp.stdout)
+    if not timebase or not packet:
+        return None
+    return seek + int(packet.group(1)) * int(timebase.group(1)) / int(timebase.group(2))
+
+
+# A copy starts at the last keyframe before the seek point, so a seek aimed right at
+# a keyframe can fall one GOP short: times are rounded to 1 ms, and ffmpeg seeks
+# 130 ms early in containers that index by dts (MKV). Aim slightly past it as well.
+_SEEK_NUDGES = (0.0, 0.010, 0.145)
+_KEYFRAME_TOLERANCE = 0.010
+
+
+def copy_seek_point(path: str, start_time: str) -> str | None:
+    """The -ss value that makes a stream copy begin at start_time, else None."""
     start = time_to_seconds(start_time)
     if start is None:
-        return False
-    cp = run([FFPROBE, "-v", "error", "-select_streams", "v:0",
-              "-skip_frame", "nokey",
-              "-show_entries", "frame=best_effort_timestamp_time",
-              "-read_intervals", f"{start:.3f}%+0.5",
-              "-of", "csv=p=0", path], label="keyframe")
-    if cp.returncode != 0:
-        return False
-    for line in cp.stdout.splitlines():
-        try:
-            ts = float(line.strip())
-        except ValueError:
-            continue
-        if abs(ts - start) <= 0.010:    # ~one frame tolerance
-            return True
-    return False
+        return None
+    for nudge in _SEEK_NUDGES:
+        first = _copy_start(path, start + nudge)
+        if first is not None and abs(first - start) <= _KEYFRAME_TOLERANCE:
+            return seconds_to_time(start + nudge)
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -438,7 +491,7 @@ def detect_first_change(path: str) -> str:
     args = [FFMPEG, "-hide_banner", "-i", path,
             "-vf", "freezedetect=n=-40dB:d=1", "-map", "0:v:0", "-f", "null", "-"]
     log_cmd("detect", args)
-    proc = spawn(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    proc = spawn(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     frozen = False
     result = ""
     try:
@@ -468,51 +521,57 @@ def detect_first_change(path: str) -> str:
 def build_trim_args(input_path: str, out_path: str, start: str, end: str,
                     encoder_mode: str) -> tuple[list[str], str]:
     """Return (ffmpeg_args, resolved_mode). end may be '' to trim to EOF."""
+    suffix = Path(out_path).suffix.lower()
     mode = encoder_mode
+    seek = copy_seek_point(input_path, start) if mode in ("smart", "copy") else None
     if mode == "smart":
-        mode = "copy" if start_on_keyframe(input_path, start) else smart_fallback_encoder()
+        mode = "copy" if seek else smart_fallback_encoder(suffix)
 
     if mode == "copy":
-        args = ["-y", "-ss", start]
+        args = ["-y", "-ss", seek or start]
         if end:
             args += ["-to", end]
-        args += ["-i", input_path, "-c", "copy", "-map", "0",
-                 "-avoid_negative_ts", "make_zero", out_path]
+        args += ["-i", input_path, "-map", "0", "-c", "copy"]
     else:
         args = ["-y", "-i", input_path, "-ss", start]
         if end:
             args += ["-to", end]
-        args += ["-c:v", mode] + quality_args(mode)
-        args += ["-c:a", "aac", "-b:a", "192k", "-map", "0",
-                 "-avoid_negative_ts", "make_zero", out_path]
+        # Encode the first video stream only: cover art would fail as H.264.
+        args += ["-map", "0", "-c", "copy", "-c:v:0", mode] + quality_args(mode)
+        args += audio_args(suffix)
+    # -dn: camera telemetry / timecode tracks cannot be muxed and abort the trim.
+    args += ["-dn", "-avoid_negative_ts", "make_zero", out_path]
     return args, mode
 
 
 def trim_video(input_path: str, output_path: str, start: str, end: str,
                encoder_mode: str, replace_source: bool,
                on_proc=None) -> tuple[bool, str]:
-    """Run ffmpeg to trim. Returns (success, message)."""
+    """Run ffmpeg to trim. Returns (success, message).
+
+    Always writes a temp file beside the target and swaps it in on success, so a
+    failed trim never damages an existing file.
+    """
     if not input_path or not os.path.exists(input_path):
         return False, "Input file not found"
-
-    if replace_source:
-        p = Path(input_path)
-        out_path = str(p.with_name(p.stem + ".vt_tmp" + p.suffix))
-    else:
+    if not replace_source:
         if not output_path:
             return False, "No output path specified"
-        if os.path.abspath(input_path) == os.path.abspath(output_path):
+        if os.path.exists(output_path) and os.path.samefile(input_path, output_path):
             return False, 'Output equals input — enable "Overwrite source" to replace it'
-        out_path = output_path
+
+    final = input_path if replace_source else output_path
+    p = Path(final)
+    tmp_path = str(p.with_name(p.stem + ".vt_tmp" + p.suffix))
 
     log_file("trim", input_path)
-    args, mode = build_trim_args(input_path, out_path, start, end, encoder_mode)
+    args, mode = build_trim_args(input_path, tmp_path, start, end, encoder_mode)
     log(f"  start={start} end={end or 'EOF'} mode={mode} "
         f"replace={replace_source}")
     full = [FFMPEG, "-hide_banner"] + args
     log_cmd("trim", full)
 
-    proc = spawn(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    proc = spawn(full, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if on_proc:
         on_proc(proc)
     try:
@@ -522,24 +581,17 @@ def trim_video(input_path: str, output_path: str, start: str, end: str,
         _release(proc)
 
     if proc.returncode != 0:
-        if replace_source:
-            _silent_remove(out_path)
+        _silent_remove(tmp_path)
         tail = out[-1500:] if len(out) > 1500 else out
         log(f"→ trim {os.path.basename(input_path)}: FAILED (exit {proc.returncode})")
         return False, f"ffmpeg error (exit {proc.returncode}):\n{tail}"
 
-    if not os.path.exists(out_path):
-        return False, "ffmpeg reported success but no output file was created"
-    size_mb = os.path.getsize(out_path) / (1024 * 1024)
-
-    final = out_path
-    if replace_source:
-        try:
-            os.replace(out_path, input_path)   # atomic on same filesystem
-        except OSError as e:
-            _silent_remove(out_path)
-            return False, f"Trim ok but could not replace source: {e}"
-        final = input_path
+    try:
+        size_mb = os.path.getsize(tmp_path) / (1024 * 1024)
+        os.replace(tmp_path, final)            # atomic on same filesystem
+    except OSError as e:
+        _silent_remove(tmp_path)
+        return False, f"Trim ok but could not write {final}: {e}"
 
     how = "lossless copy" if mode == "copy" else f"re-encoded ({mode})"
     verb = "Replaced source" if replace_source else "Saved"
@@ -617,7 +669,7 @@ class ScanThread(QThread):
                 "-t", f"{self.window:.3f}", "-vf", "freezedetect=n=-40dB:d=1",
                 "-map", "0:v:0", "-an", "-f", "null", "-"]
         log_cmd("scan", args)
-        proc = spawn(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        proc = spawn(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         with self._lock:
             self._procs.add(proc)
         err = proc.stderr.read() if proc.stderr else ""

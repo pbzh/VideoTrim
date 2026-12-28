@@ -27,16 +27,16 @@ There are **no tests** and no linter configured.
 
 ## Core behavior
 
-**Encoder detection** — `available_encoders()` runs `ffmpeg -encoders` and string-matches the fixed `_HW_ENCODERS` table (top of [videotrim.py](videotrim.py)): `h264/hevc_videotoolbox` (macOS), `h264/hevc/av1_amf` (AMD AMF). Only matched encoders appear in the UI. "Stream Copy" is always present.
+**Encoder detection** — `available_encoders()` takes the fixed `_HW_ENCODERS` table (`h264/hevc_videotoolbox` on macOS, `h264/hevc/av1_amf` for AMD AMF), keeps those listed by `ffmpeg -encoders`, then test-encodes a few blank frames with each one. The listing only shows what ffmpeg was compiled with, so the test is what proves GPU/driver support. Cached per run. "Smart" and "Stream Copy" are always present.
 
-**Quality flags** — centralized in `quality_args(encoder)`; each vendor uses a different rate-control knob: videotoolbox `-q:v 80`, amf `-rc cqp -qp_i 16 -qp_p 16 -quality quality` (no `qp_b` — av1_amf rejects it), libx26x `-crf 16 -preset medium`. Single source of truth — keep it that way when adding encoders.
+**Quality flags** — centralized in `quality_args(encoder)`; each vendor uses a different rate-control knob: videotoolbox `-q:v 80`, amf `-rc cqp -qp_i 16 -qp_p 16 -quality quality` (no `qp_b` — av1_amf rejects it), libx26x `-crf 16 -preset medium`, libvpx `-crf 18 -b:v 0`. `audio_args(suffix)` picks AAC, or Opus/AC-3 for WebM/MPEG-PS, which cannot hold AAC. Single source of truth — keep it that way when adding encoders.
 
-**Smart mode** — `build_trim_args()` resolves `smart` to `copy` when `start_on_keyframe()` says the start lands on a keyframe (±10 ms, probed via `ffprobe -skip_frame nokey`), else to `smart_fallback_encoder()`: `h264_videotoolbox` on macOS, `h264_amf` on Windows, `libx264` last.
+**Smart mode** — `build_trim_args()` resolves `smart` to `copy` when `copy_seek_point()` finds a `-ss` value whose stream copy really begins at the requested start (±10 ms). It asks ffmpeg itself (one-packet `framecrc` copy) and tries a few seek points slightly past the start, because ffmpeg otherwise lands one GOP early (ms rounding; dts-indexed containers like MKV). Otherwise `smart_fallback_encoder(suffix)`: first working H.264 hardware encoder, else `libx264`; `libvpx-vp9` for WebM.
 
 **Trim ffmpeg args** — two distinct paths in `build_trim_args()`:
 - **Copy mode**: `-ss`/`-to` *before* `-i` (input seeking) → fast, cuts to nearest keyframe, `-c copy`.
 - **Re-encode mode**: `-ss`/`-to` *after* `-i` (output seeking) → frame-accurate. Audio re-encoded to `aac -b:a 192k`.
-- Both use `-map 0` and `-avoid_negative_ts make_zero`. `end` may be `''` to trim to EOF.
+- Both use `-map 0 -c copy -dn` and `-avoid_negative_ts make_zero`; re-encode overrides only `-c:v:0` and the audio codec, so subtitles are copied and data tracks (telemetry) are dropped. `end` may be `''` to trim to EOF.
 
 **Freeze detection ("Detect" button + Folder Freeze Scan)** — `detect_first_change()` runs `ffmpeg -vf freezedetect` and `parse_initial_freeze()` reads `freeze_start`/`freeze_end` from stderr: only treats a freeze as the intro if it begins at/near t=0; the matching `freeze_end` becomes the suggested start time. Freezes shorter than 1 s are ignored.
 
@@ -52,4 +52,4 @@ There are **no tests** and no linter configured.
 ## Conventions
 - `.gitattributes` enforces **LF line endings repo-wide** — do not introduce CRLF.
 - Times in the UI/params are `HH:MM:SS.mmm` (millisecond precision), passed straight to ffmpeg `-ss`/`-to`.
-- Output filename auto-derived with `_trimmed` suffix; existing-file overwrite is confirmed in the UI. Replace-source writes to a temp file first, then swaps.
+- Output filename auto-derived with `_trimmed` suffix; existing-file overwrite is confirmed in the UI. Every trim writes a `.vt_tmp` file beside the target first, then swaps it in on success.

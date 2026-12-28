@@ -150,7 +150,7 @@ MP4, MKV, AVI, MOV, TS, FLV, WMV, WebM, M4V, MPG, MPEG, 3GP — any format suppo
 
 **Stream copy** places `-ss` before `-i` (input seeking) for maximum speed. **Re-encode modes** place `-ss` after `-i` (output seeking) for frame-accurate cuts.
 
-Hardware encoders are auto-detected by probing `ffmpeg -encoders` at startup. Only encoders available on your system are shown in the UI.
+Hardware encoders are auto-detected at startup: each one your ffmpeg build lists is test-run on a few blank frames, and only those that work on your GPU are shown. Smart mode falls back to software x264 (VP9 for WebM) when none does.
 
 ### AMD AMF requirements (Windows)
 
