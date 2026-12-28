@@ -9,7 +9,7 @@ Minimal-quality-loss trimming built on ffmpeg:
   * VideoToolbox    — hardware H.264 / HEVC, frame-accurate, near-lossless.
 
 Hardware encoders are auto-detected per machine: Apple VideoToolbox on macOS,
-AMD AMF and Intel Quick Sync on Windows (software x264 is the fallback).
+AMD AMF on Windows (software x264 is the fallback).
 
 Extras:
   * Detect Start    — find the first real frame change (skip a frozen intro).
@@ -351,9 +351,6 @@ _HW_ENCODERS = [
      "AMD hardware HEVC (Windows) — smaller files"),
     ("AV1 (AMD AMF)", "av1_amf",
      "AMD hardware AV1 (RDNA3+, Windows) — best compression"),
-    ("H.264 (Intel QSV)", "h264_qsv", "Intel Quick Sync H.264"),
-    ("HEVC (Intel QSV)", "hevc_qsv", "Intel Quick Sync HEVC"),
-    ("AV1 (Intel QSV)", "av1_qsv", "Intel Quick Sync AV1"),
 ]
 
 
@@ -369,8 +366,6 @@ def quality_args(encoder: str) -> list[str]:
         return ["-q:v", "80"]           # 1-100, higher = better; ~visually lossless
     if "amf" in encoder:                # AMD: constant-QP, lower = better; no qp_b (av1)
         return ["-rc", "cqp", "-qp_i", "16", "-qp_p", "16", "-quality", "quality"]
-    if "qsv" in encoder:                # Intel: ICQ global_quality, lower = better
-        return ["-global_quality", "16"]
     if "libx26" in encoder:
         return ["-crf", "16", "-preset", "medium"]
     return []
@@ -379,7 +374,7 @@ def quality_args(encoder: str) -> list[str]:
 def smart_fallback_encoder() -> str:
     """Best available HW encoder for a frame-accurate re-encode, by platform."""
     out = (run([FFMPEG, "-hide_banner", "-encoders"], label="encoders").stdout or "")
-    prefer = ["h264_videotoolbox"] if sys.platform == "darwin" else ["h264_amf", "h264_qsv"]
+    prefer = ["h264_videotoolbox"] if sys.platform == "darwin" else ["h264_amf"]
     for enc in prefer:
         if enc in out:
             return enc

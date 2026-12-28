@@ -27,11 +27,11 @@ There are **no tests** and no linter configured.
 
 ## Core behavior
 
-**Encoder detection** — `available_encoders()` runs `ffmpeg -encoders` and string-matches the fixed `_HW_ENCODERS` table (top of [videotrim.py](videotrim.py)): `h264/hevc_videotoolbox` (macOS), `h264/hevc/av1_amf` (AMD AMF), `h264/hevc/av1_qsv` (Intel QSV). Only matched encoders appear in the UI. "Stream Copy" is always present.
+**Encoder detection** — `available_encoders()` runs `ffmpeg -encoders` and string-matches the fixed `_HW_ENCODERS` table (top of [videotrim.py](videotrim.py)): `h264/hevc_videotoolbox` (macOS), `h264/hevc/av1_amf` (AMD AMF). Only matched encoders appear in the UI. "Stream Copy" is always present.
 
-**Quality flags** — centralized in `quality_args(encoder)`; each vendor uses a different rate-control knob: videotoolbox `-q:v 80`, amf `-rc cqp -qp_i 16 -qp_p 16 -quality quality` (no `qp_b` — av1_amf rejects it), qsv `-global_quality 16`, libx26x `-crf 16 -preset medium`. Single source of truth — keep it that way when adding encoders.
+**Quality flags** — centralized in `quality_args(encoder)`; each vendor uses a different rate-control knob: videotoolbox `-q:v 80`, amf `-rc cqp -qp_i 16 -qp_p 16 -quality quality` (no `qp_b` — av1_amf rejects it), libx26x `-crf 16 -preset medium`. Single source of truth — keep it that way when adding encoders.
 
-**Smart mode** — `build_trim_args()` resolves `smart` to `copy` when `start_on_keyframe()` says the start lands on a keyframe (±10 ms, probed via `ffprobe -skip_frame nokey`), else to `smart_fallback_encoder()`: `h264_videotoolbox` on macOS, first of `h264_amf`/`h264_qsv` on Windows, `libx264` last.
+**Smart mode** — `build_trim_args()` resolves `smart` to `copy` when `start_on_keyframe()` says the start lands on a keyframe (±10 ms, probed via `ffprobe -skip_frame nokey`), else to `smart_fallback_encoder()`: `h264_videotoolbox` on macOS, `h264_amf` on Windows, `libx264` last.
 
 **Trim ffmpeg args** — two distinct paths in `build_trim_args()`:
 - **Copy mode**: `-ss`/`-to` *before* `-i` (input seeking) → fast, cuts to nearest keyframe, `-c copy`.
