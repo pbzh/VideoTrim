@@ -78,7 +78,7 @@ jobs:
       - name: Install build tools
         run: |
           brew install ffmpeg
-          python -m pip install PyQt6 pyinstaller
+          python -m pip install PyQt6 pyinstaller delocate
           mkdir -p "$RUNNER_TEMP/bin" && ln -s "$(which python)" "$RUNNER_TEMP/bin/python3"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Build app
@@ -88,18 +88,26 @@ jobs:
           ditto -c -k --keepParent build/macos-python/dist/VideoTrim.app \
             "build/release/VideoTrim-${VERSION#v}-macOS-AppleSilicon.zip"
       - name: Unpack it and check that it works
+        shell: bash             # adds pipefail
         run: |
           ditto -x -k build/release/*.zip "$RUNNER_TEMP/unpacked"
           app="$RUNNER_TEMP/unpacked/VideoTrim.app"
           codesign --verify --deep --strict "$app"
-          if find "$app" -type f \( -name '*.dylib' -o -perm -u+x \) -exec otool -L {} + \
-              | grep -E '^\s+(/opt/homebrew|/usr/local)'; then
-            echo "The app still needs Homebrew libraries" >&2; exit 1
+          # Every library the app needs must be inside it. LC_ID_DYLIB is only a library's own name.
+          left=$(find "$app" -type f \( -name '*.dylib' -o -name '*.so' -o -perm -u+x \) -exec otool -l {} + \
+            | awk '/ cmd LC_/ { id = /LC_ID_DYLIB/ } / name \/(opt\/homebrew|usr\/local)\// && !id' || true)
+          if [ -n "$left" ]; then
+            echo "The app still needs Homebrew libraries:"; echo "$left"; exit 1
           fi
           test -f "$app/Contents/Resources/LICENSE"
-          bin="$app/Contents/Frameworks"
-          env -i "$bin/ffprobe" -hide_banner -version | head -n 1
+          bin="$app/Contents/Frameworks/ffmpeg-bin"
+          loaded=$(env -i DYLD_PRINT_LIBRARIES=1 "$bin/ffmpeg" -version 2>&1)
+          grep -c "ffmpeg-bin/lib/libavcodec" <<<"$loaded"
+          if grep -E "/opt/homebrew|PyQt6" <<<"$loaded"; then
+            echo "ffmpeg loads libraries from the wrong place"; exit 1
+          fi
           env -i "$bin/ffmpeg" -v error -f lavfi -i testsrc2=d=1 -c:v libx264 "$RUNNER_TEMP/t.mp4"
+          env -i "$bin/ffprobe" -v error -show_entries stream=codec_name -of csv=p=0 "$RUNNER_TEMP/t.mp4" | grep -x h264
           env -i HOME="$HOME" "$app/Contents/MacOS/VideoTrim" & pid=$!
           sleep 20
           kill "$pid"           # fails if the app already exited
