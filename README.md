@@ -7,7 +7,7 @@ A simple, fast desktop video trimmer built with **Python + PyQt6** (`videotrim.p
 - **Video preview** with built-in player, scrub bar, and frame-stepping controls
 - **Millisecond-precision** trim range with manual entry or set-from-playhead buttons
 - **Smart mode** (default) — lossless stream-copy when the start is on a keyframe, otherwise a frame-accurate near-lossless hardware re-encode
-- **Stream copy mode** — instant, lossless trimming with no re-encoding (cuts on nearest keyframe)
+- **Stream copy mode** — instant, lossless trimming with no re-encoding (starts at the keyframe before Start)
 - **Hardware-accelerated encoding** — frame-accurate trimming using Apple VideoToolbox (H.264, HEVC) or AMD AMF (H.264, HEVC, AV1)
 - **Cross-platform** — runs on macOS (ARM and Intel) and Windows
 - Displays video format, codec, and audio information
@@ -123,7 +123,7 @@ The installer layout is defined in [`installer.iss`](installer.iss); bump
    - Drag the scrub bar to seek
 3. Click **Set Start** / **Set End** to capture trim points from the current playhead position, or type times directly in the `HH:MM:SS.mmm` fields
 4. Choose an encoding mode:
-   - **Stream Copy** — fastest, no quality loss, but trims to the nearest keyframe
+   - **Stream Copy** — fastest, no quality loss, but starts at the keyframe before Start
    - **H.264 / HEVC (VideoToolbox)** — hardware-accelerated, frame-accurate *(macOS)*
    - **H.264 / HEVC / AV1 (AMD AMF)** — hardware-accelerated, frame-accurate *(AMD GPU)*
 
@@ -148,7 +148,7 @@ MP4, MKV, AVI, MOV, TS, FLV, WMV, WebM, M4V, MPG, MPEG, 3GP — any format suppo
 | H.264 / HEVC (VideoToolbox) | Fast | Frame-accurate | Near-lossless (q 80) | macOS |
 | H.264 / HEVC / AV1 (AMD AMF) | Fast | Frame-accurate | Near-lossless (cqp 16) | Windows + AMD GPU |
 
-**Stream copy** places `-ss` before `-i` (input seeking) for maximum speed. **Re-encode modes** place `-ss` after `-i` (output seeking) for frame-accurate cuts.
+**Stream copy** places `-ss` before `-i` (input seeking) for maximum speed. **Re-encode modes** jump to 30 s before the start, then place `-ss` after `-i` (output seeking) for frame-accurate cuts.
 
 Hardware encoders are auto-detected at startup: each one your ffmpeg build lists is test-run on a few blank frames, and only those that work on your GPU are shown. Smart mode falls back to software x264 (VP9 for WebM) when none does.
 

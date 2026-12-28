@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A single-file desktop video trimmer that wraps `ffmpeg`/`ffprobe`:
 
-- `videotrim.py` — Python + PyQt6 (~1500 lines), macOS + Windows
+- `videotrim.py` — Python + PyQt6 (~1600 lines), macOS + Windows
 
 ## Commands
 
@@ -35,10 +35,10 @@ There are **no tests** and no linter configured.
 
 **Trim ffmpeg args** — two distinct paths in `build_trim_args()`:
 - **Copy mode**: `-ss`/`-to` *before* `-i` (input seeking) → fast, cuts to nearest keyframe, `-c copy`.
-- **Re-encode mode**: `-ss`/`-to` *after* `-i` (output seeking) → frame-accurate. Audio re-encoded to `aac -b:a 192k`.
+- **Re-encode mode**: a fast input seek to 30 s before the start, then `-ss`/`-to` *after* `-i` (output seeking) → frame-accurate without decoding from 0. TS and MPEG-PS skip the input seek (`_FAST_SEEK_EXTS`): it shifts their cut by a few frames. Audio re-encoded, see `audio_args()`.
 - Both use `-map 0 -c copy -dn` and `-avoid_negative_ts make_zero`; re-encode overrides only `-c:v:0` and the audio codec, so subtitles are copied and data tracks (telemetry) are dropped. `end` may be `''` to trim to EOF.
 
-**Freeze detection ("Detect" button + Folder Freeze Scan)** — `detect_first_change()` runs `ffmpeg -vf freezedetect` and `parse_initial_freeze()` reads `freeze_start`/`freeze_end` from stderr: only treats a freeze as the intro if it begins at/near t=0; the matching `freeze_end` becomes the suggested start time. Freezes shorter than 1 s are ignored.
+**Freeze detection ("Detect" button + Folder Freeze Scan)** — both use `find_intro_freeze()`, which streams `ffmpeg -vf freezedetect,showinfo` and kills it as soon as the answer is known: at `freeze_end`, or at the first frame past 1.5 s with no freeze (no intro). Only a freeze that begins before 0.5 s counts as an intro; the matching `freeze_end` becomes the suggested start time. Freezes shorter than 1 s are ignored.
 
 ## Architecture notes
 

@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""VideoTrim — a simple, fast video trimmer for macOS (Apple Silicon).
+"""VideoTrim — a simple, fast video trimmer for macOS and Windows.
 
 Minimal-quality-loss trimming built on ffmpeg:
   * Smart mode      — lossless stream-copy when the cut is on a keyframe,
-                      otherwise a frame-accurate near-lossless VideoToolbox
-                      re-encode.
+                      otherwise a frame-accurate near-lossless re-encode.
   * Stream Copy     — instant, lossless, keyframe-aligned.
   * VideoToolbox    — hardware H.264 / HEVC, frame-accurate, near-lossless.
 
@@ -35,6 +34,7 @@ import threading
 import subprocess
 from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from PyQt6.QtCore import Qt, QUrl, QThread, pyqtSignal, QObject
@@ -461,56 +461,55 @@ def copy_seek_point(path: str, start_time: str) -> str | None:
 
 _FS_RE = re.compile(r"freeze_start:\s*([\d.]+)")
 _FE_RE = re.compile(r"freeze_end:\s*([\d.]+)")
+_PTS_RE = re.compile(r"pts_time:\s*([\d.]+)")
+
+_INTRO_LATEST_START = 0.5       # a freeze that begins later is not an intro
+_FREEZE_MIN = 1.0               # seconds; shorter freezes are ignored
 
 
-def parse_initial_freeze(text: str) -> tuple[bool, float, bool]:
-    """Return (starts_frozen, freeze_end_seconds, has_end).
+class IntroFreeze(NamedTuple):
+    frozen: bool
+    end: float | None           # None: still frozen where decoding stopped
+    failed: bool                # ffmpeg could not read the file
 
-    Detects a freeze that begins at/near t=0 (a frozen intro).
+
+def find_intro_freeze(path: str, worker: FfmpegThread, label: str,
+                      window: float | None = None) -> IntroFreeze:
+    """Look for a frozen intro, decoding no further than needed (at most `window` s).
+
+    showinfo prints each frame's time after freezedetect has seen it, so once a frame
+    past the last possible detection arrives without a freeze, there is no intro.
     """
-    frozen = False
-    for line in text.splitlines():
-        if "freeze_start:" in line:
-            m = _FS_RE.search(line)
-            if m and float(m.group(1)) < 0.5:
-                frozen = True
-        elif "freeze_end:" in line and frozen:
-            m = _FE_RE.search(line)
-            if m:
-                return True, float(m.group(1)), True
-    return frozen, 0.0, False
-
-
-def detect_first_change(path: str, worker: FfmpegThread) -> str:
-    """First real frame change as HH:MM:SS.mmm ('' if no ≥1s frozen intro).
-
-    Streams ffmpeg and stops the moment the first freeze_end is seen, so it
-    only decodes up to the first change instead of the whole file.
-    """
-    log_file("detect", path)
-    args = [FFMPEG, "-hide_banner", "-i", path,
-            "-vf", "freezedetect=n=-40dB:d=1", "-map", "0:v:0", "-f", "null", "-"]
-    log_cmd("detect", args)
+    limit = ["-t", f"{window:.3f}"] if window else []
+    args = [FFMPEG, "-hide_banner", "-i", path, *limit,
+            "-vf", f"freezedetect=n=-40dB:d={_FREEZE_MIN},showinfo=checksum=0",
+            "-map", "0:v:0", "-f", "null", "-"]
+    log_cmd(label, args)
     proc = spawn(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     worker.track(proc)
     frozen = False
-    result = ""
     try:
-        assert proc.stderr is not None
         for line in proc.stderr:
-            if "freeze_start:" in line:
-                m = _FS_RE.search(line)
-                if m and float(m.group(1)) < 0.5:
-                    frozen = True
-            elif "freeze_end:" in line and frozen:
-                m = _FE_RE.search(line)
-                if m:
-                    result = seconds_to_time(float(m.group(1)))
-                    proc.kill()
-                    break
-        proc.wait()
+            if m := _FS_RE.search(line):
+                frozen = frozen or float(m.group(1)) < _INTRO_LATEST_START
+            elif frozen and (m := _FE_RE.search(line)):
+                return IntroFreeze(True, float(m.group(1)), False)
+            elif not frozen and (m := _PTS_RE.search(line)) \
+                    and float(m.group(1)) >= _INTRO_LATEST_START + _FREEZE_MIN:
+                return IntroFreeze(False, None, False)
+        return IntroFreeze(frozen, None, proc.wait() != 0 and not frozen)
     finally:
+        proc.kill()
+        proc.wait()
+        proc.stderr.close()
         _release(proc)
+
+
+def detect_first_change(path: str, worker: FfmpegThread) -> str:
+    """First real frame change as HH:MM:SS.mmm ('' if no ≥1s frozen intro)."""
+    log_file("detect", path)
+    freeze = find_intro_freeze(path, worker, "detect")
+    result = seconds_to_time(freeze.end) if freeze.end is not None else ""
     log(f"→ detect {os.path.basename(path)}: {result or 'no frozen intro'}")
     return result
 
@@ -518,6 +517,11 @@ def detect_first_change(path: str, worker: FfmpegThread) -> str:
 # --------------------------------------------------------------------------
 # Trimming
 # --------------------------------------------------------------------------
+
+# Containers whose input seek keeps exact timestamps; TS and MPEG-PS drift by frames.
+_FAST_SEEK_EXTS = VIDEO_EXTS - {".ts", ".mpg", ".mpeg"}
+_SEEK_MARGIN = 30.0             # seconds decoded before an exact cut; > any sane GOP
+
 
 def build_trim_args(input_path: str, out_path: str, start: str, end: str,
                     encoder_mode: str) -> tuple[list[str], str]:
@@ -534,9 +538,14 @@ def build_trim_args(input_path: str, out_path: str, start: str, end: str,
             args += ["-to", end]
         args += ["-i", input_path, "-map", "0", "-c", "copy"]
     else:
-        args = ["-y", "-i", input_path, "-ss", start]
+        # Jump close with a fast input seek, then cut exactly with an output seek.
+        skip = 0.0
+        if Path(input_path).suffix.lower() in _FAST_SEEK_EXTS:
+            skip = max(0.0, time_to_seconds(start) - _SEEK_MARGIN)
+        args = ["-y", "-ss", f"{skip:.3f}", "-i", input_path,
+                "-ss", f"{time_to_seconds(start) - skip:.3f}"]
         if end:
-            args += ["-to", end]
+            args += ["-to", f"{time_to_seconds(end) - skip:.3f}"]
         # Encode the first video stream only: cover art would fail as H.264.
         args += ["-map", "0", "-c", "copy", "-c:v:0", mode] + quality_args(mode)
         args += audio_args(suffix)
@@ -706,29 +715,20 @@ class ScanThread(FfmpegThread):
             row["error"] = "stopped"
             return row
         log_file("scan", path)
-        args = [FFMPEG, "-hide_banner", "-i", path,
-                "-t", f"{self.window:.3f}", "-vf", "freezedetect=n=-40dB:d=1",
-                "-map", "0:v:0", "-an", "-f", "null", "-"]
-        log_cmd("scan", args)
-        proc = spawn(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        self.track(proc)
-        err = proc.stderr.read() if proc.stderr else ""
-        proc.wait()
-        _release(proc)
+        freeze = find_intro_freeze(path, self, "scan", self.window)
 
         if self.cancelled:
             row["error"] = "stopped"
             return row
-        if proc.returncode != 0 and "freeze" not in err:
+        if freeze.failed:
             row["error"] = "probe failed"
             return row
 
-        frozen, end, has_end = parse_initial_freeze(err)
-        if frozen:
+        if freeze.frozen:
             row["frozen"] = True
-            if has_end:
-                row["freeze_sec"] = end
-                row["first_change"] = seconds_to_time(end)
+            if freeze.end is not None:
+                row["freeze_sec"] = freeze.end
+                row["first_change"] = seconds_to_time(freeze.end)
             else:
                 row["freeze_sec"] = self.window
                 row["first_change"] = ">" + seconds_to_time(self.window)

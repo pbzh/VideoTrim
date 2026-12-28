@@ -108,7 +108,8 @@ cross-platform encoder logic**. Ask the user before merging — do not force-pus
 
 - Scan speed: investigated on M2 — decode was already ~20× realtime, so the
   streaming/early-kill rewrite was *slower* (progress-pipe + teardown overhead)
-  and was reverted; hwaccel gave no win there. On slower Windows decode or
+  and was reverted (since solved without the progress pipe: `find_intro_freeze()`
+  stops at 1.5 s when there is no intro, 3-5x faster in a Linux test); hwaccel gave no win there. On slower Windows decode or
   large/4K/HEVC files, an `-hwaccel` decode or early-kill may help — re-measure
   on the actual Windows files before optimizing.
 - Possible next: show live ffmpeg progress (frame/time) in the log window for the
