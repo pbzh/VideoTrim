@@ -7,7 +7,7 @@ name: Release builds
 on:
   push:
     tags: ["v*"]
-    branches: ["**"]
+    branches: ["**", "!main"]     # merged changes were already built on their branch
     paths:
       - .github/workflows/release.yml
       - build-*.ps1
@@ -135,7 +135,7 @@ jobs:
           ## License
           VideoTrim is free software under the GNU GPL v3 or later. The source code is attached below.
 
-          Included software:           [FFmpeg](https://ffmpeg.org/download.html) (GPL build), [PyQt6](https://www.riverbankcomputing.com/software/pyqt/) (GPL v3) and [Qt](https://www.qt.io/) (LGPL v3).
+          Included software: [FFmpeg](https://ffmpeg.org/download.html) (GPL build), [PyQt6](https://www.riverbankcomputing.com/software/pyqt/) (GPL v3) and [Qt](https://www.qt.io/) (LGPL v3).
           EOF
           gh release create "$VERSION" files/* --draft --verify-tag \
             --title "VideoTrim ${VERSION#v}" --notes-file notes.md --generate-notes
