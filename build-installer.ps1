@@ -10,26 +10,29 @@
 # Produces: build\installer\VideoTrim-Setup-<version>.exe
 
 #Requires -Version 5.1
+param([string]$Version = '1.0.0')
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 Set-Location -LiteralPath $PSScriptRoot
 
-# 1. Generate icons (idempotent) then build the app folder.
-Write-Host "== Generating icons ==" -ForegroundColor Cyan
-python assets\make_icon.py
-
+# 1. Build the app folder. Icons are committed; run assets\make_icon.py to change them.
 Write-Host "== Building app (PyInstaller) ==" -ForegroundColor Cyan
 & "$PSScriptRoot\build-windows.ps1"
 
 # 2. Locate the Inno Setup compiler (iscc.exe).
-$iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
-if (-not $iscc) {
+$isccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+if ($isccCmd) {
+    $iscc = $isccCmd.Source
+} else {
     $candidates = @(
-        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-        "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+        "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe",
+        "${env:ProgramFiles}\Inno Setup *\ISCC.exe",
+        "${env:LOCALAPPDATA}\Programs\Inno Setup *\ISCC.exe"
     )
-    $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $iscc = Get-Item $candidates -ErrorAction SilentlyContinue |
+        Select-Object -First 1 -ExpandProperty FullName
 }
 if (-not $iscc) {
     Write-Error "Inno Setup compiler (ISCC.exe) not found.`nInstall with: winget install JRSoftware.InnoSetup"
@@ -38,7 +41,8 @@ if (-not $iscc) {
 
 Write-Host "== Compiling installer (Inno Setup) ==" -ForegroundColor Cyan
 Write-Host "Using ISCC: $iscc"
-& $iscc "installer.iss"
+& $iscc "/DAppVersion=$Version" "installer.iss"
+if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed (exit $LASTEXITCODE)" }
 
 Write-Host ""
 Write-Host "Installer written to: build\installer\" -ForegroundColor Green

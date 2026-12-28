@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 pbzh
 """VideoTrim — a simple, fast video trimmer for macOS and Windows.
 
 Minimal-quality-loss trimming built on ffmpeg:

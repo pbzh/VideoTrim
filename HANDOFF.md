@@ -30,7 +30,8 @@ How the code works is in [CLAUDE.md](CLAUDE.md); how to use and build it is in
    can be opened, so build it from `_encoder_works()` in `videotrim.py`.
 3. "Overwrite source" on a file that is open in the preview. The preview is
    released first because Windows is expected to lock the file.
-4. A PyInstaller build: bundled ffmpeg is found and no console windows flash.
+4. The installer: no console windows flash. (GitHub Actions already checks that the
+   installed app starts and that its bundled ffmpeg encodes.)
 
 ## Open ideas
 
@@ -38,4 +39,5 @@ How the code works is in [CLAUDE.md](CLAUDE.md); how to use and build it is in
 - NVIDIA NVENC, if someone needs it: a row in `_HW_ENCODERS` plus `quality_args()`.
 - Split `videotrim.py` into engine, workers and GUI.
 - Checkboxes are hard to see in the dark theme.
-- The README links to a LICENSE file that does not exist.
+- License: GPL v3 or later, because the apps bundle PyQt6 (GPL v3) and a GPL build of
+  ffmpeg. Moving to PySide6 would be needed for a more permissive one.

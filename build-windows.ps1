@@ -49,7 +49,9 @@ python -m PyInstaller `
     --add-binary "${ffprobe};." `
     --add-data "$PSScriptRoot\assets\icon.png;." `
     --add-data "$PSScriptRoot\assets\icon.ico;." `
+    --add-data "$PSScriptRoot\LICENSE;." `
     videotrim.py
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed (exit $LASTEXITCODE)" }
 
 Write-Host ""
 Write-Host "Built: $distPath\VideoTrim\VideoTrim.exe"
