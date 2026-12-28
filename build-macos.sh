@@ -12,11 +12,14 @@ set -euo pipefail
 cd "$(dirname "$0")"
 ROOT="$(pwd)"
 
-FFMPEG="$(command -v ffmpeg)"
-FFPROBE="$(command -v ffprobe)"
+# "|| true": without it, set -e ends the script before the message below.
+FFMPEG="$(command -v ffmpeg || true)"
+FFPROBE="$(command -v ffprobe || true)"
 
 if [[ -z "$FFMPEG" || -z "$FFPROBE" ]]; then
-  echo "ffmpeg/ffprobe not found on PATH. Install with: brew install ffmpeg" >&2
+  echo "ffmpeg:  ${FFMPEG:-not found on PATH}" >&2
+  echo "ffprobe: ${FFPROBE:-not found on PATH}" >&2
+  echo "Install both with: brew install ffmpeg" >&2
   exit 1
 fi
 
