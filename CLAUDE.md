@@ -29,7 +29,7 @@ pip install pytest
 python -m pytest                     # ~20-30 s, needs ffmpeg/ffprobe on PATH
 python -m pytest tests/test_engine.py -k smart
 ```
-`tests/test_engine.py` checks trims and freeze detection frame by frame against real ffmpeg output; `tests/test_gui.py` drives the window headless. Clips are generated per run in `tests/conftest.py`. Tests force software encoding, so AMF/VideoToolbox still need a manual check on real hardware. No linter is configured.
+`tests/test_engine.py` checks trims and freeze detection frame by frame against real ffmpeg output; `tests/test_gui.py` drives the window headless. Clips are generated per run in `tests/conftest.py`. Tests force software encoding, so AMF/VideoToolbox still need a manual check on real hardware. GitHub Actions runs the suite on macOS for every pull request (`.github/workflows/tests.yml`). No linter is configured.
 
 ## Core behavior
 
