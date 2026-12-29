@@ -102,8 +102,8 @@ jobs:
           test -f "$app/Contents/Resources/LICENSE"
           bin="$app/Contents/Frameworks/ffmpeg-bin"
           loaded=$(env -i DYLD_PRINT_LIBRARIES=1 "$bin/ffmpeg" -version 2>&1)
-          grep -c "ffmpeg-bin/lib/libavcodec" <<<"$loaded"
-          if grep -E "/opt/homebrew|PyQt6" <<<"$loaded"; then
+          grep "^dyld.*ffmpeg-bin/lib/libavcodec" <<<"$loaded"
+          if grep -E "^dyld.*(/opt/homebrew|PyQt6)" <<<"$loaded"; then
             echo "ffmpeg loads libraries from the wrong place"; exit 1
           fi
           env -i "$bin/ffmpeg" -v error -f lavfi -i testsrc2=d=1 -c:v libx264 "$RUNNER_TEMP/t.mp4"
