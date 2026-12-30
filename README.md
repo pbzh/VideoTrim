@@ -27,6 +27,10 @@ ffmpeg is included.
 - **macOS 15 or newer, Apple Silicon:** unpack `VideoTrim-<version>-macOS-AppleSilicon.zip` and move VideoTrim to Applications. If macOS
   blocks it, use *System Settings > Privacy & Security > Open Anyway*.
 
+> **The Windows version is not tested.** An automated check only confirms that it installs, starts
+> and can encode a short clip. Trimming in the app, *Overwrite source* and AMD hardware encoding
+> have not been tried on Windows. Work on copies of your videos.
+
 The apps are not signed, which is why both systems warn. On an Intel Mac, run from source as below.
 
 ## The app (`videotrim.py`)
