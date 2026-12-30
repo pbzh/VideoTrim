@@ -11,7 +11,8 @@ How the code works is in [CLAUDE.md](CLAUDE.md); how to use and build it is in
 - [Pull request 2](https://github.com/pbzh/VideoTrim/pull/2) holds the code review
   fixes, the faster scan and exact cuts, the removal of Intel Quick Sync, the
   pytest suite and the macOS workflow.
-- Target machine: a Windows PC with an AMD GPU, for batch work with AMF.
+- Available for manual checks: a MacBook Air. There is no Windows PC with an AMD GPU
+  any more (2026-12-30), so AMF stays untested unless someone with one tries it.
 
 ## Verified
 
@@ -20,7 +21,7 @@ How the code works is in [CLAUDE.md](CLAUDE.md); how to use and build it is in
 - macOS, since then: the test suite in GitHub Actions, which forces software
   encoding. See the pull request for the latest result.
 
-## Not verified yet — do this first on Windows
+## Not verified yet — needs Windows, item 2 also an AMD GPU
 
 1. `python -m pytest`.
 2. AMF: open the log (Ctrl+L), run a Smart trim that starts between keyframes, and
