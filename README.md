@@ -20,10 +20,11 @@ A simple, fast desktop video trimmer built with **Python + PyQt6** (`videotrim.p
 
 ## Download
 
-Installers are on the [Releases page](https://github.com/pbzh/VideoTrim/releases). ffmpeg is included.
+Get the [latest release](https://github.com/pbzh/VideoTrim/releases/latest): the files are under *Assets*.
+ffmpeg is included.
 
-- **Windows 10/11:** run the `Setup` file. If SmartScreen warns, choose *More info*, then *Run anyway*.
-- **macOS 15 or newer, Apple Silicon:** unpack the zip and move VideoTrim to Applications. If macOS
+- **Windows 10/11:** run `VideoTrim-Setup-<version>.exe`. If SmartScreen warns, choose *More info*, then *Run anyway*.
+- **macOS 15 or newer, Apple Silicon:** unpack `VideoTrim-<version>-macOS-AppleSilicon.zip` and move VideoTrim to Applications. If macOS
   blocks it, use *System Settings > Privacy & Security > Open Anyway*.
 
 The apps are not signed, which is why both systems warn. On an Intel Mac, run from source as below.
@@ -137,10 +138,13 @@ committed; to change them, edit `assets/icon.svg` and run
 
 ## Publishing a release
 
-1. Push a version tag from `main`: `git tag v1.0.0`, then `git push origin v1.0.0`
+1. Push a new version tag from `main`, for example `git tag v1.1.0`, then `git push origin v1.1.0`
 2. GitHub Actions builds and checks the Windows installer and the macOS app, then
-   creates a **draft** release with both
-3. Try the files, edit the notes and click **Publish release** on the Releases page
+   creates a **draft** release with both. If no Mac was free, open the run and click
+   **Re-run failed jobs**
+3. On the Releases page, open that draft with its pencil icon, try the files, edit the
+   notes and click **Publish release**. Do not use *Draft a new release*: that makes a
+   second, empty one
 
 ---
 
